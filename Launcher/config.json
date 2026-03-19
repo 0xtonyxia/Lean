@@ -9,20 +9,20 @@
   "environment": "backtesting", // "live-paper", "backtesting", "live-interactive", "live-interactive-iqfeed"
 
   // algorithm class selector
-  "algorithm-type-name": "BasicTemplateFrameworkAlgorithm",
+  "algorithm-type-name": "TQQQPortfolioStrategy",
 
   // Algorithm language selector - options CSharp, Python
-  "algorithm-language": "CSharp",
+  "algorithm-language": "Python",
 
   //Physical DLL location
-  "algorithm-location": "QuantConnect.Algorithm.CSharp.dll",
-  //"algorithm-location": "../../../Algorithm.Python/BasicTemplateFrameworkAlgorithm.py",
+  //"algorithm-location": "QuantConnect.Algorithm.CSharp.dll",
+  "algorithm-location": "/Users/tonyxia/work/Lean/Algorithm.Python/strategies/TQQQPortfolioStrategy.py",
 
   //Research notebook
   //"composer-dll-directory": ".",
 
   // engine
-  "data-folder": "../../../Data/",
+  "data-folder": "/Users/tonyxia/work/Lean/Data/",
 
   // debugging configuration - options for debugging-method LocalCmdLine, VisualStudio, Debugpy, PyCharm
   "debugging": false,
@@ -332,7 +332,7 @@
   "regression-test-languages": [ "CSharp", "Python" ],
 
   // Additional paths to include in python for import resolution
-  "python-additional-paths": [],
+  "python-additional-paths": ["/Users/tonyxia/work/Lean/Launcher/bin/Release"],
 
   "environments": {
 
