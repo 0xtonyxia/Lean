@@ -24,7 +24,7 @@ import yfinance as yf
 # Configuration
 # ---------------------------------------------------------------------------
 
-TICKERS = ["TQQQ", "BTAL", "GLD", "XLP", "CURE"]
+TICKERS = ["TQQQ", "BTAL", "GLD", "XLP", "CURE", "SPY"]  # SPY = Lean benchmark
 
 REPO_ROOT = Path(__file__).resolve().parents[2]          # Lean repo root
 DATA_DIR  = REPO_ROOT / "Data" / "equity" / "usa" / "daily"
@@ -52,22 +52,41 @@ def to_lean_csv(df: pd.DataFrame) -> str:
 
 
 def download_ticker(ticker: str) -> pd.DataFrame:
-    """Download all available daily data for a ticker with retries."""
+    """Download all available daily data for a ticker with retries.
+
+    Tries yf.download() first (faster); falls back to Ticker.history()
+    which uses a different HTTP path and is more resilient to SSL errors.
+    """
+    last_exc = None
     for attempt in range(1, RETRY_ATTEMPTS + 1):
+        # Primary: yf.download
         try:
             df = yf.download(ticker, period="max", auto_adjust=True,
                              progress=False, multi_level_index=False)
             if df is not None and len(df) > 0:
-                # Keep only OHLCV columns
                 df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
-                df.index = pd.to_datetime(df.index)
+                df.index = pd.to_datetime(df.index).tz_localize(None)
                 df.sort_index(inplace=True)
                 return df
         except Exception as exc:
+            last_exc = exc
+
+        # Fallback: Ticker.history (different HTTP path, survives curl SSL issues)
+        try:
+            t = yf.Ticker(ticker)
+            df = t.history(period="max", auto_adjust=True)
+            if df is not None and len(df) > 0:
+                df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+                df.index = pd.to_datetime(df.index).tz_localize(None)
+                df.sort_index(inplace=True)
+                return df
+        except Exception as exc:
+            last_exc = exc
             print(f"  [{ticker}] attempt {attempt} failed: {exc}")
+
         if attempt < RETRY_ATTEMPTS:
             time.sleep(RETRY_DELAY)
-    raise RuntimeError(f"Failed to download {ticker} after {RETRY_ATTEMPTS} attempts")
+    raise RuntimeError(f"Failed to download {ticker} after {RETRY_ATTEMPTS} attempts: {last_exc}")
 
 
 def save_to_lean(ticker: str, df: pd.DataFrame) -> Path:
