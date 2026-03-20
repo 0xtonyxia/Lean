@@ -29,6 +29,11 @@ class TQQQPortfolioStrategy(QCAlgorithm):
             equity = self.add_equity(ticker, Resolution.DAILY)
             equity.set_data_normalization_mode(DataNormalizationMode.RAW)
 
+        # Benchmark: use SPY at daily resolution (hourly data may be stale/missing)
+        spy = self.add_equity("SPY", Resolution.DAILY)
+        spy.set_data_normalization_mode(DataNormalizationMode.RAW)
+        self.set_benchmark("SPY")
+
         # Rebalance on the first trading day of every year, 30 min after open
         self.schedule.on(
             self.date_rules.year_start(list(self.WEIGHTS.keys())[0]),
