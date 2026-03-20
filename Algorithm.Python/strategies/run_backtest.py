@@ -56,9 +56,9 @@ def parse_args() -> argparse.Namespace:
         help="Skip HTML report generation after backtest.",
     )
     p.add_argument(
-        "--open",
+        "--no-open",
         action="store_true",
-        help="Open the HTML report in the default browser after generation.",
+        help="Do NOT open the HTML report in the browser (default: auto-open).",
     )
     return p.parse_args()
 
@@ -166,7 +166,7 @@ def main() -> None:
 
     # ── HTML Report ─────────────────────────────────────────────
     if not args.no_report:
-        generate_report(output_dir, strategy_name, args.open)
+        generate_report(output_dir, strategy_name, not args.no_open)
 
     # ── Symlink latest ──────────────────────────────────────────
     latest_link = OUTPUT_ROOT / "latest"
