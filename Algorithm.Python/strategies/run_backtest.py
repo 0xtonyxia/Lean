@@ -4,33 +4,82 @@ Run a Lean backtest and collect all output into:
     <repo>/output/<strategy_name>-<YYYYMMDD_HHMMSS>/
 
 Automatically:
-  1. Creates a timestamped output directory
-  2. Invokes the Lean engine with --results-destination-folder
-  3. Generates an interactive HTML report from the JSON results
-  4. Prints a summary with file locations
+  1. Detects and sets DOTNET_ROOT / PYTHONNET_PYDLL / PYTHONHOME
+  2. Creates a timestamped output directory
+  3. Invokes the Lean engine with --results-destination-folder
+  4. Generates an interactive HTML report from the JSON results
+  5. Prints a summary with file locations
 
 Usage:
     python3.11 run_backtest.py                                # uses config.json defaults
     python3.11 run_backtest.py --strategy MyAlgo               # override strategy class name
     python3.11 run_backtest.py --algo-file /path/to/algo.py    # override algorithm location
     python3.11 run_backtest.py --no-report                     # skip HTML report generation
-
-Prerequisites:
-    export DOTNET_ROOT="/opt/homebrew/opt/dotnet/libexec"
-    export PATH="$DOTNET_ROOT:$PATH"
-    export PYTHONNET_PYDLL="<path-to-python3.11-dylib>"
 """
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
+import sysconfig
 from datetime import datetime
 from pathlib import Path
 
 REPO_ROOT   = Path(__file__).resolve().parents[2]
 LAUNCHER    = REPO_ROOT / "Launcher"
 OUTPUT_ROOT = REPO_ROOT / "output"
+
+
+# ---------------------------------------------------------------------------
+# Environment auto-detection
+# ---------------------------------------------------------------------------
+
+def _ensure_env() -> None:
+    """Auto-detect and set DOTNET_ROOT, PYTHONNET_PYDLL, PYTHONHOME.
+
+    Skips any variable that is already set in the environment.
+    """
+
+    # ── DOTNET_ROOT ─────────────────────────────────────────────
+    if not os.environ.get("DOTNET_ROOT"):
+        # Homebrew (macOS ARM): /opt/homebrew/opt/dotnet/libexec
+        # Homebrew (macOS x86): /usr/local/opt/dotnet/libexec
+        # Manual install:       /usr/local/share/dotnet
+        candidates = [
+            Path("/opt/homebrew/opt/dotnet/libexec"),
+            Path("/usr/local/opt/dotnet/libexec"),
+            Path("/usr/local/share/dotnet"),
+        ]
+        for c in candidates:
+            if (c / "dotnet").exists() or (c / "sdk").is_dir():
+                os.environ["DOTNET_ROOT"] = str(c)
+                break
+
+    dotnet_root = os.environ.get("DOTNET_ROOT", "")
+    if dotnet_root:
+        # Ensure dotnet is on PATH
+        current_path = os.environ.get("PATH", "")
+        if dotnet_root not in current_path:
+            os.environ["PATH"] = f"{dotnet_root}:{current_path}"
+
+    # ── PYTHONNET_PYDLL ─────────────────────────────────────────
+    if not os.environ.get("PYTHONNET_PYDLL"):
+        # macOS Homebrew framework layout
+        libdir  = sysconfig.get_config_var("LIBDIR") or ""
+        ldlib   = sysconfig.get_config_var("LDLIBRARY") or ""
+        # Framework path (macOS): .../Python.framework/Versions/3.11/Python
+        fw_path = Path(libdir).parent / "Python"
+        if fw_path.exists():
+            os.environ["PYTHONNET_PYDLL"] = str(fw_path)
+        elif ldlib:
+            full = Path(libdir) / ldlib
+            if full.exists():
+                os.environ["PYTHONNET_PYDLL"] = str(full)
+
+    # ── PYTHONHOME ──────────────────────────────────────────────
+    if not os.environ.get("PYTHONHOME"):
+        os.environ["PYTHONHOME"] = sys.prefix
 
 
 def parse_args() -> argparse.Namespace:
@@ -150,7 +199,15 @@ def generate_report(output_dir: Path, strategy_name: str, open_browser: bool) ->
 
 
 def main() -> None:
+    _ensure_env()
     args = parse_args()
+
+    # Verify dotnet is available
+    if not shutil.which("dotnet"):
+        print("ERROR: 'dotnet' not found on PATH.")
+        print("  Install .NET SDK: brew install dotnet")
+        print(f"  DOTNET_ROOT={os.environ.get('DOTNET_ROOT', '(not set)')}")
+        sys.exit(1)
 
     strategy_name = resolve_strategy_name(args)
     timestamp     = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -159,6 +216,8 @@ def main() -> None:
 
     print(f"  Strategy : {strategy_name}")
     print(f"  Output   : {output_dir}")
+    print(f"  DOTNET   : {os.environ.get('DOTNET_ROOT', '(not set)')}")
+    print(f"  PYDLL    : {os.environ.get('PYTHONNET_PYDLL', '(not set)')}")
 
     # ── Run Lean ────────────────────────────────────────────────
     lean_args = build_lean_args(args, output_dir)
