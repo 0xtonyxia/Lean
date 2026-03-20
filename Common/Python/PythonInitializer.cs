@@ -84,6 +84,11 @@ namespace QuantConnect.Python
                 {
                     var pyLock = Py.GIL();
                     PythonEngine.Shutdown();
+                    // Suppress the GILState finalizer: Shutdown() already destroyed the
+                    // Python runtime (and the GIL with it), so letting the GC call
+                    // pyLock.Finalize() on the finalizer thread would throw
+                    // "GIL must always be released from the same thread that acquired it".
+                    GC.SuppressFinalize(pyLock);
                 }
                 catch (Exception ex)
                 {
