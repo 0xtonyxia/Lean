@@ -20,8 +20,8 @@ class TQQQPortfolioStrategy(QCAlgorithm):
     }
 
     def initialize(self):
-        self.set_start_date(2011, 9, 14)
-        self.set_end_date(2026, 3, 18)
+        self.set_start_date(2017, 1, 1)
+        self.set_end_date(2026, 3, 31)
         self.set_cash(100_000)
 
         # Add securities at daily resolution
@@ -41,31 +41,28 @@ class TQQQPortfolioStrategy(QCAlgorithm):
             self.rebalance,
         )
 
-        # Track rebalance dates for reporting
+        # Track state
         self._last_rebalance = None
-
-    def on_warmup_finished(self):
-        # Force an initial rebalance on the very first day after warmup
-        self.rebalance()
+        self._initial_invested = False
 
     def rebalance(self):
         """Set holdings to target weights."""
-        # Ensure every security has data before placing orders
         for ticker in self.WEIGHTS:
             if not self.securities[ticker].has_data:
-                self.log(f"Skipping rebalance — {ticker} has no data yet")
                 return
 
         for ticker, weight in self.WEIGHTS.items():
             self.set_holdings(ticker, weight)
 
         self._last_rebalance = self.time
+        self._initial_invested = True
         self.log(f"Rebalanced on {self.time.date()}  "
                  f"Portfolio value: ${self.portfolio.total_portfolio_value:,.2f}")
 
     def on_data(self, data: Slice):
-        # All logic is handled by the scheduled rebalance; nothing extra needed.
-        pass
+        # First-day entry: invest as soon as all securities have data
+        if not self._initial_invested:
+            self.rebalance()
 
     def on_end_of_algorithm(self):
         self.log("=== Final Portfolio ===")

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3.11
 """
-Generate an interactive HTML backtest report from Lean's JSON output.
+Generate a professional interactive HTML backtest report from Lean JSON output.
+
+Modeled after testfol.io — light theme, multi-tab layout with:
+  Summary | Metrics | Returns | Drawdown | Risk vs Return
 
 Usage:
     python3.11 generate_report.py [results_json] [output_html]
-
-Defaults:
-    results_json : Launcher/TQQQPortfolioStrategy.json
-    output_html  : Launcher/TQQQPortfolioStrategy-report.html
 """
 
 import json
+import math
 import sys
-from datetime import datetime, timezone
+import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -20,6 +21,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER  = REPO_ROOT / "Launcher"
+DATA_DIR  = REPO_ROOT / "Data" / "equity" / "usa" / "daily"
 
 results_json = Path(sys.argv[1]) if len(sys.argv) > 1 else LAUNCHER / "TQQQPortfolioStrategy.json"
 orders_json  = results_json.with_name(results_json.stem + "-order-events.json")
@@ -39,442 +41,1112 @@ if orders_json.exists():
 charts     = result["charts"]
 statistics = result["statistics"]
 rt_stats   = result.get("runtimeStatistics", {})
+rolling    = result.get("rollingWindow", {})
 
 # ---------------------------------------------------------------------------
-# Parse chart series helpers
+# Comparison portfolio engine
 # ---------------------------------------------------------------------------
-def ts_to_iso(ts: float) -> str:
+def read_lean_daily(ticker: str) -> dict[str, float]:
+    """Read a Lean daily zip → {date_str: close_price}."""
+    zp = DATA_DIR / f"{ticker.lower()}.zip"
+    if not zp.exists():
+        return {}
+    with zipfile.ZipFile(zp) as zf:
+        content = zf.read(zf.namelist()[0]).decode()
+    prices = {}
+    for line in content.strip().splitlines():
+        parts = line.split(",")
+        if len(parts) < 5:
+            continue
+        dt_str = parts[0][:8]  # yyyyMMdd
+        d = f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}"
+        prices[d] = float(parts[4]) / 10_000  # close
+    return prices
+
+
+def simulate_buy_and_hold(prices: dict[str, float], dates: list[str],
+                          initial: float = 100_000) -> list[float]:
+    """Simulate 100% buy-and-hold for a single asset over given dates."""
+    equity = []
+    shares = 0.0
+    for i, d in enumerate(dates):
+        px = prices.get(d)
+        if px is None:
+            equity.append(equity[-1] if equity else initial)
+            continue
+        if shares == 0 and px > 0:
+            shares = initial / px
+        equity.append(shares * px if shares > 0 else initial)
+    return equity
+
+
+def simulate_rebalance_portfolio(
+    weights: dict[str, float],
+    all_prices: dict[str, dict[str, float]],
+    dates: list[str],
+    initial: float = 100_000,
+) -> list[float]:
+    """Simulate a multi-asset portfolio with annual rebalancing on Jan 1st."""
+    tickers = list(weights.keys())
+    equity = []
+    shares = {}  # ticker -> shares
+    last_rebal_year = None
+
+    for d in dates:
+        # Get prices; skip if any ticker has no price
+        pxs = {}
+        missing = False
+        for t in tickers:
+            px = all_prices.get(t, {}).get(d)
+            if px is None or px <= 0:
+                missing = True
+                break
+            pxs[t] = px
+
+        if missing:
+            equity.append(equity[-1] if equity else initial)
+            continue
+
+        year = int(d[:4])
+        need_rebal = (not shares) or (last_rebal_year is not None and year > last_rebal_year)
+
+        if need_rebal:
+            # Calculate current total value
+            total = sum(shares.get(t, 0) * pxs[t] for t in tickers) if shares else initial
+            if total <= 0:
+                total = initial
+            # Rebalance
+            for t in tickers:
+                shares[t] = (total * weights[t]) / pxs[t]
+            last_rebal_year = year
+
+        total_val = sum(shares.get(t, 0) * pxs[t] for t in tickers)
+        equity.append(total_val)
+
+    return equity
+
+
+def compute_stats(equity: list[float], dates: list[str]) -> dict:
+    """Compute all portfolio statistics from an equity curve.
+
+    Metrics follow testfol.io definitions:
+      Ending Value          – last equity value
+      Cumulative Return     – (end/start - 1), ignoring cashflows
+      CAGR                  – compound annual growth rate
+      MWRR                  – money-weighted RoR (= CAGR when no external cashflows)
+      Max Drawdown          – max peak-to-trough decline (%)
+      Avg Drawdown          – average drawdown depth when below ATH (%)
+      Longest Drawdown      – longest consecutive time below ATH (years)
+      Volatility            – annualized std of daily returns
+      Sharpe                – mean(daily_r) / std(daily_r) * sqrt(252)
+      Sortino               – mean(daily_r) / downside_dev * sqrt(252)
+                              downside_dev = sqrt( mean( min(r,0)^2 ) )  (target=0)
+      Calmar                – CAGR / max_drawdown
+      Ulcer Index           – sqrt( mean( dd_pct^2 ) )
+      UPI                   – CAGR / Ulcer Index
+    """
+    if len(equity) < 2:
+        return {k: 0 for k in [
+            "end_val", "cumul_ret", "cagr", "mwrr", "max_dd", "avg_dd",
+            "longest_dd_yrs", "volatility", "sharpe", "sortino", "calmar",
+            "ulcer", "upi", "beta", "dd_series",
+        ]}
+
+    start_val = equity[0]
+    end_val = equity[-1]
+    cumul_ret = (end_val / start_val - 1) * 100
+
+    d0 = datetime.strptime(dates[0], "%Y-%m-%d")
+    d1 = datetime.strptime(dates[-1], "%Y-%m-%d")
+    years = (d1 - d0).days / 365.25
+    cagr_val = ((end_val / start_val) ** (1 / years) - 1) * 100 if years > 0 else 0
+    mwrr = cagr_val  # no external cashflows
+
+    # ── Daily returns ─────────────────────────────────────────
+    daily_rets = []
+    for i in range(1, len(equity)):
+        if equity[i - 1] > 0:
+            daily_rets.append(equity[i] / equity[i - 1] - 1)
+
+    n = len(daily_rets) if daily_rets else 1
+    mean_r = sum(daily_rets) / n if daily_rets else 0
+
+    # Volatility = annualized std of daily returns
+    std_r = (sum((r - mean_r) ** 2 for r in daily_rets) / n) ** 0.5
+    vol = std_r * (252 ** 0.5) * 100
+
+    # Sharpe = mean / std * sqrt(252)   (risk-free = 0)
+    sharpe = (mean_r / std_r) * (252 ** 0.5) if std_r > 0 else 0
+
+    # Sortino: downside deviation = sqrt( mean( min(r, 0)^2 ) )
+    #   uses ALL returns in denominator, squares only negative ones
+    downside_sq = sum(min(r, 0) ** 2 for r in daily_rets)
+    downside_dev = (downside_sq / n) ** 0.5
+    sortino = (mean_r / downside_dev) * (252 ** 0.5) if downside_dev > 0 else 0
+
+    # ── Drawdown series + Max DD / Longest DD spans ─────────
+    peak = equity[0]
+    peak_idx = 0
+    max_dd = 0.0
+    max_dd_peak_idx = 0   # index of peak before max DD trough
+    max_dd_trough_idx = 0 # index of trough
+    max_dd_recov_idx = None  # index where equity recovers above peak (or end)
+    dd_series_out = []
+    longest_dd_days = 0
+    longest_dd_start_idx = 0
+    longest_dd_end_idx = 0
+    current_dd_start_idx = 0
+    current_dd_days = 0
+    dd_depths = []
+
+    for i, v in enumerate(equity):
+        if v >= peak:
+            peak = v
+            peak_idx = i
+            current_dd_days = 0
+            current_dd_start_idx = i
+        dd_pct = (v - peak) / peak * 100 if peak > 0 else 0
+        dd_series_out.append(dd_pct)
+        if dd_pct < 0:
+            current_dd_days += 1
+            dd_depths.append(abs(dd_pct))
+            if current_dd_days > longest_dd_days:
+                longest_dd_days = current_dd_days
+                longest_dd_start_idx = current_dd_start_idx
+                longest_dd_end_idx = i
+        if abs(dd_pct) > max_dd:
+            max_dd = abs(dd_pct)
+            max_dd_peak_idx = peak_idx
+            max_dd_trough_idx = i
+
+    # Find recovery point for max DD (first time equity >= peak after trough)
+    _peak_at_max_dd = equity[max_dd_peak_idx]
+    max_dd_recov_idx = len(equity) - 1  # default: end
+    for i in range(max_dd_trough_idx + 1, len(equity)):
+        if equity[i] >= _peak_at_max_dd:
+            max_dd_recov_idx = i
+            break
+
+    longest_dd_yrs = round(longest_dd_days / 252, 2)
+
+    # Avg drawdown: average depth when below ATH
+    avg_dd = sum(dd_depths) / len(dd_depths) if dd_depths else 0
+
+    # Calmar = CAGR / max DD
+    calmar = abs(cagr_val / max_dd) if max_dd > 0 else 0
+
+    # Ulcer Index = sqrt( mean( dd%^2 ) ) over ALL periods (including 0%)
+    dd_sq_all = sum(d ** 2 for d in dd_series_out)
+    ulcer = (dd_sq_all / len(dd_series_out)) ** 0.5 if dd_series_out else 0
+
+    # UPI = CAGR / Ulcer Index
+    upi = cagr_val / ulcer if ulcer > 0 else 0
+
+    return {
+        "end_val": end_val,
+        "cumul_ret": cumul_ret,
+        "cagr": cagr_val,
+        "mwrr": mwrr,
+        "max_dd": max_dd,
+        "avg_dd": avg_dd,
+        "longest_dd_yrs": longest_dd_yrs,
+        "volatility": vol,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "calmar": calmar,
+        "ulcer": ulcer,
+        "upi": upi,
+        "beta": 0.0,
+        "dd_series": dd_series_out,
+        # Span indices for annotation
+        "max_dd_peak_idx": max_dd_peak_idx,
+        "max_dd_trough_idx": max_dd_trough_idx,
+        "max_dd_recov_idx": max_dd_recov_idx,
+        "longest_dd_start_idx": longest_dd_start_idx,
+        "longest_dd_end_idx": longest_dd_end_idx,
+    }
+
+
+def compute_beta(equity: list[float], bench_equity: list[float]) -> float:
+    """Compute beta of equity curve vs benchmark equity curve."""
+    if len(equity) < 3 or len(bench_equity) < 3:
+        return 0.0
+    n = min(len(equity), len(bench_equity))
+    r_a, r_b = [], []
+    for i in range(1, n):
+        if equity[i - 1] > 0 and bench_equity[i - 1] > 0:
+            r_a.append(equity[i] / equity[i - 1] - 1)
+            r_b.append(bench_equity[i] / bench_equity[i - 1] - 1)
+    if len(r_b) < 2:
+        return 0.0
+    mean_b = sum(r_b) / len(r_b)
+    mean_a = sum(r_a) / len(r_a)
+    cov = sum((a - mean_a) * (b - mean_b) for a, b in zip(r_a, r_b)) / len(r_a)
+    var_b = sum((b - mean_b) ** 2 for b in r_b) / len(r_b)
+    return cov / var_b if var_b > 0 else 0.0
+
+
+def compute_diversification_ratio(
+    weights: dict[str, float],
+    all_prices: dict[str, dict[str, float]],
+    dates: list[str],
+) -> float:
+    """Diversification Ratio = weighted avg of asset volatilities / portfolio volatility.
+
+    > 1 means diversification benefit; = 1 for single asset.
+    """
+    tickers = list(weights.keys())
+    # Collect daily returns per asset (aligned to common dates)
+    asset_rets = {t: [] for t in tickers}
+    port_rets = []
+    prev_px = {}
+    for d in dates:
+        pxs = {}
+        ok = True
+        for t in tickers:
+            px = all_prices.get(t, {}).get(d)
+            if px is None or px <= 0:
+                ok = False
+                break
+            pxs[t] = px
+        if not ok:
+            continue
+        if prev_px:
+            for t in tickers:
+                asset_rets[t].append(pxs[t] / prev_px[t] - 1)
+            # Weighted portfolio return for this day
+            pr = sum(weights[t] * (pxs[t] / prev_px[t] - 1) for t in tickers)
+            port_rets.append(pr)
+        prev_px = pxs
+
+    if len(port_rets) < 10:
+        return 1.0
+
+    n = len(port_rets)
+    # Individual asset annualized volatilities
+    asset_vols = {}
+    for t in tickers:
+        rets = asset_rets[t]
+        m = sum(rets) / len(rets)
+        v = (sum((r - m) ** 2 for r in rets) / len(rets)) ** 0.5 * (252 ** 0.5)
+        asset_vols[t] = v
+
+    # Weighted average of individual vols
+    wavg_vol = sum(weights[t] * asset_vols[t] for t in tickers)
+
+    # Portfolio vol
+    pm = sum(port_rets) / n
+    port_vol = (sum((r - pm) ** 2 for r in port_rets) / n) ** 0.5 * (252 ** 0.5)
+
+    return wavg_vol / port_vol if port_vol > 0 else 1.0
+
+
+# Build comparison portfolios
+# Use strategy date range
+_comp_prices = {
+    t: read_lean_daily(t) for t in ["SPY", "QQQ", "TQQQ", "BTAL"]
+}
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def ts_to_iso(ts):
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
 
-def extract_xy(series_data: dict, key: str):
-    """Return (dates, values) from a [timestamp, value] series."""
+def extract_xy(series_data, key):
     pts = series_data.get(key, {}).get("values", [])
-    dates  = [ts_to_iso(p[0]) for p in pts]
-    values = [p[1] for p in pts]
-    return dates, values
+    return [ts_to_iso(p[0]) for p in pts], [p[1] for p in pts]
 
-def extract_ohlc(series_data: dict, key: str):
-    """Return (dates, close) from a [timestamp, o, h, l, c] equity series."""
+def extract_ohlc(series_data, key):
     pts = series_data.get(key, {}).get("values", [])
-    dates  = [ts_to_iso(p[0]) for p in pts]
-    closes = [p[4] if len(p) >= 5 else p[1] for p in pts]
-    return dates, closes
+    return [ts_to_iso(p[0]) for p in pts], [p[4] if len(p) >= 5 else p[1] for p in pts]
 
-# ---------------------------------------------------------------------------
-# Equity & benchmark
-# ---------------------------------------------------------------------------
-eq_series  = charts["Strategy Equity"]["series"]
-eq_dates, eq_vals = extract_ohlc(eq_series, "Equity")
-
-bm_series  = charts["Benchmark"]["series"]
-bm_dates, bm_vals = extract_xy(bm_series, "Benchmark")
-
-# Normalise benchmark to same starting value
-if bm_vals and eq_vals:
-    bm_scale = eq_vals[0] / bm_vals[0]
-    bm_vals  = [v * bm_scale for v in bm_vals]
-
-# ---------------------------------------------------------------------------
-# Drawdown
-# ---------------------------------------------------------------------------
-dd_series = charts["Drawdown"]["series"]
-dd_dates, dd_vals = extract_xy(dd_series, "Equity Drawdown")
-dd_vals = [v * 100 for v in dd_vals]   # → percent
-
-# ---------------------------------------------------------------------------
-# Annual returns
-# ---------------------------------------------------------------------------
-def annual_returns(dates, values):
-    """Compute calendar-year returns from equity curve."""
-    by_year = {}
-    for d, v in zip(dates, values):
-        yr = d[:4]
-        by_year.setdefault(yr, []).append(v)
-    years, rets = [], []
-    prev = None
-    for yr in sorted(by_year):
-        start = by_year[yr][0]
-        end   = by_year[yr][-1]
-        if prev is not None:
-            rets.append(round((end / prev - 1) * 100, 2))
-        else:
-            rets.append(round((end / start - 1) * 100, 2))
-        years.append(yr)
-        prev = end
-    return years, rets
-
-ann_years, ann_rets = annual_returns(eq_dates, eq_vals)
-ann_colors = ["#16a34a" if r >= 0 else "#dc2626" for r in ann_rets]
-
-# ---------------------------------------------------------------------------
-# Portfolio margin (weights over time)
-# ---------------------------------------------------------------------------
-margin_series = charts.get("Portfolio Margin", {}).get("series", {})
-tickers_in_margin = list(margin_series.keys())
-margin_dates = None
-margin_traces = {}
-for ticker in tickers_in_margin:
-    dates_t, vals_t = extract_xy(margin_series, ticker)
-    if margin_dates is None and dates_t:
-        margin_dates = dates_t
-    margin_traces[ticker] = vals_t
-
-# ---------------------------------------------------------------------------
-# Orders (fills only)
-# ---------------------------------------------------------------------------
-fills = [o for o in orders_list if o.get("status") == "filled"]
-fill_dates  = [ts_to_iso(o["time"]) for o in fills]
-fill_syms   = [o.get("symbolValue", o.get("symbol", "")) for o in fills]
-fill_qty    = [o.get("fillQuantity", 0) for o in fills]
-fill_px     = [o.get("fillPrice", 0) for o in fills]
-fill_dir    = [o.get("direction", "") for o in fills]
-fill_colors = ["#16a34a" if d == "buy" else "#dc2626" for d in fill_dir]
-fill_text   = [f"{d.upper()} {sym}<br>{abs(q):.0f} @ ${p:.2f}"
-               for d, sym, q, p in zip(fill_dir, fill_syms, fill_qty, fill_px)]
-
-# ---------------------------------------------------------------------------
-# Statistics table rows
-# ---------------------------------------------------------------------------
-STAT_ROWS = [
-    ("Net Profit",               statistics.get("Net Profit", "")),
-    ("CAGR",                     statistics.get("Compounding Annual Return", "")),
-    ("Sharpe Ratio",             statistics.get("Sharpe Ratio", "")),
-    ("Sortino Ratio",            statistics.get("Sortino Ratio", "")),
-    ("Max Drawdown",             statistics.get("Drawdown", "")),
-    ("Drawdown Recovery (days)", statistics.get("Drawdown Recovery", "")),
-    ("Win Rate",                 statistics.get("Win Rate", "")),
-    ("Loss Rate",                statistics.get("Loss Rate", "")),
-    ("Avg Win",                  statistics.get("Average Win", "")),
-    ("Avg Loss",                 statistics.get("Average Loss", "")),
-    ("Profit-Loss Ratio",        statistics.get("Profit-Loss Ratio", "")),
-    ("Alpha",                    statistics.get("Alpha", "")),
-    ("Beta",                     statistics.get("Beta", "")),
-    ("Annual Std Dev",           statistics.get("Annual Standard Deviation", "")),
-    ("Information Ratio",        statistics.get("Information Ratio", "")),
-    ("Tracking Error",           statistics.get("Tracking Error", "")),
-    ("Total Orders",             statistics.get("Total Orders", "")),
-    ("Total Fees",               statistics.get("Total Fees", "")),
-    ("Portfolio Turnover",       statistics.get("Portfolio Turnover", "")),
-    ("Start Equity",             f"${float(statistics.get('Start Equity','0')):,.2f}"),
-    ("End Equity",               f"${float(statistics.get('End Equity','0')):,.2f}"),
-]
-
-stat_rows_html = "\n".join(
-    f'<tr><td class="stat-label">{label}</td><td class="stat-value">{val}</td></tr>'
-    for label, val in STAT_ROWS
-)
-
-# ---------------------------------------------------------------------------
-# Embed data as JSON for Plotly
-# ---------------------------------------------------------------------------
 def j(obj):
+    """JSON-serialize, rounding floats to 2 decimals to reduce output size."""
+    if isinstance(obj, list) and obj and isinstance(obj[0], float):
+        return "[" + ",".join(f"{v:.2f}" for v in obj) + "]"
     return json.dumps(obj)
 
-ticker_colors = {
-    "TQQQ": "#6366f1",
-    "BTAL": "#f97316",
-    "GLD":  "#eab308",
-    "XLP":  "#22c55e",
-    "CURE": "#ec4899",
-}
-def tc(t):
-    return ticker_colors.get(t.replace(" ", ""), "#94a3b8")
+def pct(s):
+    """Parse '23.017%' -> 23.017"""
+    if isinstance(s, str) and s.endswith("%"):
+        try: return float(s.rstrip("%"))
+        except: pass
+    try: return float(s)
+    except: return 0.0
 
+def fmt_pct(v, decimals=2):
+    return f"{v:+.{decimals}f}%" if v != 0 else f"0.{'0'*decimals}%"
+
+def fmt_dollar(v):
+    return f"${v:,.0f}"
+
+def fmt_num(v, decimals=2):
+    return f"{v:.{decimals}f}"
+
+# ---------------------------------------------------------------------------
+# Parse equity & benchmark
+# ---------------------------------------------------------------------------
+eq_series = charts["Strategy Equity"]["series"]
+_eq_dates_raw, _eq_vals_raw = extract_ohlc(eq_series, "Equity")
+
+# Deduplicate: keep last value per date
+_seen = {}
+for d, v in zip(_eq_dates_raw, _eq_vals_raw):
+    _seen[d] = v
+eq_dates = list(_seen.keys())
+eq_vals  = list(_seen.values())
+
+bm_series = charts["Benchmark"]["series"]
+_bm_raw = {}
+for p in bm_series.get("Benchmark", {}).get("values", []):
+    d = ts_to_iso(p[0])
+    _bm_raw[d] = p[1]
+bm_dates = list(_bm_raw.keys())
+bm_vals  = list(_bm_raw.values())
+
+# Normalize benchmark to same starting value
+if bm_vals and eq_vals:
+    bm_scale = eq_vals[0] / bm_vals[0]
+    bm_vals_norm = [v * bm_scale for v in bm_vals]
+else:
+    bm_vals_norm = bm_vals
+
+# ---------------------------------------------------------------------------
+# Comparison portfolios (computed from daily price data)
+# ---------------------------------------------------------------------------
+_initial = float(statistics.get("Start Equity", 100000))
+
+def compute_annual_returns(dates, values):
+    by_year = {}
+    for d, v in zip(dates, values):
+        yr = int(d[:4])
+        by_year.setdefault(yr, []).append(v)
+    years, rets = [], []
+    prev_end = None
+    for yr in sorted(by_year):
+        end = by_year[yr][-1]
+        start = prev_end if prev_end else by_year[yr][0]
+        ret = (end / start - 1) * 100 if start else 0
+        years.append(yr)
+        rets.append(round(ret, 2))
+        prev_end = end
+    return years, rets
+
+comp_spy_eq   = simulate_buy_and_hold(_comp_prices.get("SPY", {}), eq_dates, _initial)
+comp_qqq_eq   = simulate_buy_and_hold(_comp_prices.get("QQQ", {}), eq_dates, _initial)
+comp_bt50_eq  = simulate_rebalance_portfolio(
+    {"BTAL": 0.50, "TQQQ": 0.50}, _comp_prices, eq_dates, _initial,
+)
+
+comp_strat_stats = compute_stats(eq_vals, eq_dates)  # strategy from equity curve
+comp_spy_stats   = compute_stats(comp_spy_eq, eq_dates)
+comp_qqq_stats   = compute_stats(comp_qqq_eq, eq_dates)
+comp_bt50_stats  = compute_stats(comp_bt50_eq, eq_dates)
+
+# Compute beta vs SPY for all portfolios
+comp_strat_stats["beta"] = compute_beta(eq_vals, comp_spy_eq)
+comp_spy_stats["beta"]   = 1.00
+comp_qqq_stats["beta"]   = compute_beta(comp_qqq_eq, comp_spy_eq)
+comp_bt50_stats["beta"]  = compute_beta(comp_bt50_eq, comp_spy_eq)
+
+# Excess annualized return vs SPY
+_spy_cagr = comp_spy_stats.get("cagr", 0)
+
+# Diversification ratios
+_strat_weights = {"TQQQ": 0.35, "BTAL": 0.30, "GLD": 0.15, "XLP": 0.15, "CURE": 0.05}
+_all_strat_prices = {t: read_lean_daily(t) for t in _strat_weights}
+dr_strat = compute_diversification_ratio(_strat_weights, _all_strat_prices, eq_dates)
+dr_bt50  = compute_diversification_ratio({"BTAL": 0.50, "TQQQ": 0.50}, _comp_prices, eq_dates)
+
+# Drawdown series for all portfolios (negative values, 0% at top)
+dd_strat = comp_strat_stats.get("dd_series", [])
+dd_spy   = comp_spy_stats.get("dd_series", [])
+dd_qqq   = comp_qqq_stats.get("dd_series", [])
+dd_bt50  = comp_bt50_stats.get("dd_series", [])
+
+# Precompute Y-axis floor for drawdown charts (avoids JS Math.min stack overflow)
+_dd_min = min(
+    min(dd_strat) if dd_strat else 0,
+    min(dd_spy) if dd_spy else 0,
+    min(dd_qqq) if dd_qqq else 0,
+    min(dd_bt50) if dd_bt50 else 0,
+) * 1.05
+_dd_range_json = j([round(_dd_min, 2), 2])
+
+# Also compute annual returns for comparison portfolios
+_, comp_spy_ann  = compute_annual_returns(eq_dates, comp_spy_eq) if comp_spy_eq else ([], [])
+_, comp_qqq_ann  = compute_annual_returns(eq_dates, comp_qqq_eq) if comp_qqq_eq else ([], [])
+_, comp_bt50_ann = compute_annual_returns(eq_dates, comp_bt50_eq) if comp_bt50_eq else ([], [])
+
+# Daily returns (deduplicated)
+_ret_seen = {}
+for p in eq_series.get("Return", {}).get("values", []):
+    d = ts_to_iso(p[0])
+    _ret_seen[d] = p[1] * 100
+ret_dates = list(_ret_seen.keys())
+ret_vals  = list(_ret_seen.values())
+
+# Drawdown
+dd_series = charts["Drawdown"]["series"]
+dd_dates, dd_vals = extract_xy(dd_series, "Equity Drawdown")
+dd_vals = [v * 100 for v in dd_vals]
+
+# Portfolio Margin (allocation)
+margin_series = charts.get("Portfolio Margin", {}).get("series", {})
+
+# ---------------------------------------------------------------------------
+# Annual returns computation
+# ---------------------------------------------------------------------------
+ann_years, ann_strat = compute_annual_returns(eq_dates, eq_vals)
+
+# Benchmark annual returns
+ann_bm = []
+if bm_dates and bm_vals:
+    _, ann_bm = compute_annual_returns(bm_dates, bm_vals)
+
+# Annual returns table data: year, strat_ret, strat_balance, bm_ret, bm_balance
+ann_table = []
+strat_bal = float(statistics.get("Start Equity", 100000))
+bm_bal = strat_bal
+for i, yr in enumerate(ann_years):
+    sr = ann_strat[i]
+    new_strat = strat_bal * (1 + sr / 100)
+    br = ann_bm[i] if i < len(ann_bm) else 0
+    new_bm = bm_bal * (1 + br / 100)
+    ann_table.append({
+        "year": yr, "strat_ret": sr, "strat_bal": new_strat,
+        "bm_ret": br, "bm_bal": new_bm,
+    })
+    strat_bal = new_strat
+    bm_bal = new_bm
+
+# ---------------------------------------------------------------------------
+# Return distribution stats
+# ---------------------------------------------------------------------------
+nonzero_rets = [r for r in ret_vals if r != 0]
+nonzero_rets.sort()
+
+def percentile(data, p):
+    if not data: return 0
+    k = (len(data) - 1) * p / 100
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c: return data[f]
+    return data[f] * (c - k) + data[c] * (k - f)
+
+if nonzero_rets:
+    dist_stats = {
+        "5th Percentile": percentile(nonzero_rets, 5),
+        "25th Percentile": percentile(nonzero_rets, 25),
+        "50th Percentile (Median)": percentile(nonzero_rets, 50),
+        "75th Percentile": percentile(nonzero_rets, 75),
+        "95th Percentile": percentile(nonzero_rets, 95),
+        "Mean": sum(nonzero_rets) / len(nonzero_rets),
+        "Std Deviation": (sum((r - sum(nonzero_rets)/len(nonzero_rets))**2 for r in nonzero_rets) / len(nonzero_rets)) ** 0.5,
+        "Kurtosis": 0,
+        "Best Day": max(nonzero_rets),
+        "Worst Day": min(nonzero_rets),
+        "# Positive Days": sum(1 for r in nonzero_rets if r > 0),
+        "# Negative Days": sum(1 for r in nonzero_rets if r < 0),
+    }
+else:
+    dist_stats = {}
+
+# ---------------------------------------------------------------------------
+# Top-level stats for summary row
+# ---------------------------------------------------------------------------
+start_eq = float(statistics.get("Start Equity", 100000))
+end_eq   = float(statistics.get("End Equity", 0))
+cagr     = pct(statistics.get("Compounding Annual Return", "0"))
+max_dd   = pct(statistics.get("Drawdown", "0"))
+sharpe   = float(statistics.get("Sharpe Ratio", 0))
+sortino  = float(statistics.get("Sortino Ratio", 0))
+volatility = pct(statistics.get("Annual Standard Deviation", "0"))
+calmar   = abs(cagr / max_dd) if max_dd != 0 else 0
+beta     = float(statistics.get("Beta", 0))
+alpha    = float(statistics.get("Alpha", 0))
+
+date_start = eq_dates[0] if eq_dates else ""
+date_end   = eq_dates[-1] if eq_dates else ""
+
+# Years
+if date_start and date_end:
+    d0 = datetime.strptime(date_start, "%Y-%m-%d")
+    d1 = datetime.strptime(date_end, "%Y-%m-%d")
+    years_span = round((d1 - d0).days / 365.25, 2)
+else:
+    years_span = 0
+
+# ---------------------------------------------------------------------------
+# Color helpers
+# ---------------------------------------------------------------------------
+TICKER_COLORS = {
+    "TQQQ": "#6366f1", "BTAL": "#f97316", "GLD": "#eab308",
+    "XLP": "#22c55e", "CURE": "#ec4899", "SPY": "#64748b",
+}
+
+def ret_color(v, light=False):
+    """Return CSS background color for a return value (heatmap style)."""
+    if v > 30: return "#15803d" if not light else "#bbf7d0"
+    if v > 20: return "#16a34a" if not light else "#bbf7d0"
+    if v > 10: return "#22c55e" if not light else "#dcfce7"
+    if v > 0:  return "#86efac" if not light else "#f0fdf4"
+    if v > -10: return "#fca5a5" if not light else "#fef2f2"
+    if v > -20: return "#ef4444" if not light else "#fee2e2"
+    return "#dc2626" if not light else "#fecaca"
+
+def ret_text_color(v):
+    if abs(v) > 15: return "#fff"
+    if v > 0: return "#14532d"
+    if v < 0: return "#7f1d1d"
+    return "#334155"
+
+# ---------------------------------------------------------------------------
+# Metrics table data
+# ---------------------------------------------------------------------------
+METRICS_ROWS = [
+    ("section", "Returns"),
+    ("metric", "Cumulative Return", f"{pct(statistics.get('Net Profit','0')):.2f}%"),
+    ("metric", "CAGR", f"{cagr:.2f}%"),
+    ("metric", "Best Year", f"{max(ann_strat):.2f}%" if ann_strat else "N/A"),
+    ("metric", "Worst Year", f"{min(ann_strat):.2f}%" if ann_strat else "N/A"),
+    ("metric", "Best Day", f"{dist_stats.get('Best Day',0):.2f}%"),
+    ("metric", "Worst Day", f"{dist_stats.get('Worst Day',0):.2f}%"),
+    ("metric", "Average Win", statistics.get("Average Win", "")),
+    ("metric", "Average Loss", statistics.get("Average Loss", "")),
+    ("metric", "Win Rate", statistics.get("Win Rate", "")),
+    ("metric", "Loss Rate", statistics.get("Loss Rate", "")),
+    ("metric", "Profit-Loss Ratio", statistics.get("Profit-Loss Ratio", "")),
+    ("section", "Risk"),
+    ("metric", "Annual Volatility", f"{volatility:.2f}%"),
+    ("metric", "Max Drawdown", f"{max_dd:.2f}%"),
+    ("metric", "Drawdown Recovery (days)", statistics.get("Drawdown Recovery", "")),
+    ("metric", "Sharpe Ratio", f"{sharpe:.2f}"),
+    ("metric", "Sortino Ratio", f"{sortino:.2f}"),
+    ("metric", "Calmar Ratio", f"{calmar:.2f}"),
+    ("metric", "Excess Return vs SPY", f"{cagr - _spy_cagr:+.2f}%"),
+    ("metric", "Beta", f"{beta:.2f}"),
+    ("metric", "Information Ratio", statistics.get("Information Ratio", "")),
+    ("metric", "Tracking Error", statistics.get("Tracking Error", "")),
+    ("metric", "Treynor Ratio", statistics.get("Treynor Ratio", "")),
+    ("metric", "Probabilistic Sharpe", statistics.get("Probabilistic Sharpe Ratio", "")),
+    ("section", "Portfolio"),
+    ("metric", "Total Orders", statistics.get("Total Orders", "")),
+    ("metric", "Total Fees", statistics.get("Total Fees", "")),
+    ("metric", "Portfolio Turnover", statistics.get("Portfolio Turnover", "")),
+    ("metric", "Start Equity", fmt_dollar(start_eq)),
+    ("metric", "End Equity", fmt_dollar(end_eq)),
+    ("metric", "Net Profit", fmt_dollar(end_eq - start_eq)),
+]
+
+def build_metrics_html():
+    rows = []
+    for item in METRICS_ROWS:
+        if item[0] == "section":
+            rows.append(f'<tr class="section-row"><td colspan="2">{item[1]}</td></tr>')
+        else:
+            rows.append(f'<tr><td>{item[1]}</td><td class="val">{item[2]}</td></tr>')
+    return "\n".join(rows)
+
+# ---------------------------------------------------------------------------
+# Annual returns table HTML
+# ---------------------------------------------------------------------------
+def build_annual_table_html():
+    rows = []
+    for r in reversed(ann_table):
+        bg_s = ret_color(r["strat_ret"], light=True)
+        tc_s = ret_text_color(r["strat_ret"])
+        bg_b = ret_color(r["bm_ret"], light=True)
+        tc_b = ret_text_color(r["bm_ret"])
+        rows.append(f'''<tr>
+            <td class="yr">{r["year"]}</td>
+            <td style="background:{bg_s};color:{tc_s}" class="val">{r["strat_ret"]:+.2f}%</td>
+            <td class="val">{fmt_dollar(r["strat_bal"])}</td>
+            <td style="background:{bg_b};color:{tc_b}" class="val">{r["bm_ret"]:+.2f}%</td>
+            <td class="val">{fmt_dollar(r["bm_bal"])}</td>
+        </tr>''')
+    return "\n".join(rows)
+
+# ---------------------------------------------------------------------------
+# Distribution stats table
+# ---------------------------------------------------------------------------
+def build_dist_table():
+    rows = []
+    for label, val in dist_stats.items():
+        if label.startswith("#"):
+            rows.append(f'<tr><td>{label}</td><td class="val">{int(val)}</td></tr>')
+        else:
+            rows.append(f'<tr><td>{label}</td><td class="val">{val:.4f}%</td></tr>')
+    return "\n".join(rows)
+
+# ---------------------------------------------------------------------------
+# Allocation traces for Plotly
+# ---------------------------------------------------------------------------
 margin_traces_js = ""
-for t, vals in margin_traces.items():
-    color = tc(t)
-    margin_traces_js += f"""
-        {{
-            x: {j(margin_dates)},
-            y: {j(vals)},
-            name: {j(t)},
-            type: 'scatter',
-            mode: 'lines',
-            stackgroup: 'one',
-            line: {{width: 0}},
-            fillcolor: {j(color)},
+if margin_series:
+    margin_dates_data = None
+    for t in margin_series:
+        pts = margin_series[t].get("values", [])
+        dates_t = [ts_to_iso(p[0]) for p in pts]
+        vals_t  = [p[1] for p in pts]
+        if margin_dates_data is None and dates_t:
+            margin_dates_data = dates_t
+        color = TICKER_COLORS.get(t.replace(" ", ""), "#94a3b8")
+        margin_traces_js += f"""{{
+            x: {j(dates_t)}, y: {j(vals_t)}, name: {j(t)},
+            type:'scatter', mode:'lines', stackgroup:'one',
+            line:{{width:0}}, fillcolor:{j(color)},
         }},"""
 
 # ---------------------------------------------------------------------------
-# HTML template
+# HTML
 # ---------------------------------------------------------------------------
 html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>TQQQ Portfolio Strategy — Backtest Report</title>
+<title>Backtest Report — {results_json.stem}</title>
 <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-         background: #0f172a; color: #e2e8f0; }}
+/* ── Reset & Base ──────────────────────────────────────── */
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;color:#1e293b;font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}}
 
-  /* Header */
-  .header {{ background: #1e293b; border-bottom: 1px solid #334155;
-             padding: 24px 32px; display: flex; align-items: center; gap: 32px; flex-wrap: wrap; }}
-  .header h1 {{ font-size: 1.4rem; font-weight: 700; color: #f1f5f9; }}
-  .header .sub {{ color: #94a3b8; font-size: 0.85rem; margin-top: 4px; }}
+/* ── Header ────────────────────────────────────────────── */
+.hdr{{background:#fff;border-bottom:1px solid #e2e8f0;padding:20px 32px}}
+.hdr h1{{font-size:1.5rem;font-weight:700;color:#0f172a}}
+.hdr h1 span{{color:#64748b;font-weight:400;font-size:.95rem;margin-left:8px}}
+.hdr .sub{{color:#64748b;font-size:.8rem;margin-top:4px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}}
+.badge{{display:inline-block;padding:2px 10px;border-radius:12px;font-size:.75rem;font-weight:600}}
+.badge-green{{background:#dcfce7;color:#15803d}}
+.badge-purple{{background:#f3e8ff;color:#7c3aed}}
 
-  /* KPI chips */
-  .kpis {{ display: flex; gap: 16px; flex-wrap: wrap; margin-left: auto; }}
-  .kpi {{ background: #0f172a; border: 1px solid #334155; border-radius: 10px;
-          padding: 10px 18px; text-align: center; min-width: 110px; }}
-  .kpi-val {{ font-size: 1.25rem; font-weight: 700; }}
-  .kpi-label {{ font-size: 0.72rem; color: #94a3b8; margin-top: 2px; }}
-  .green {{ color: #4ade80; }}
-  .red   {{ color: #f87171; }}
-  .blue  {{ color: #60a5fa; }}
-  .amber {{ color: #fbbf24; }}
+/* ── Stats Row ─────────────────────────────────────────── */
+.stats-row{{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:1px;background:#e2e8f0;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;margin:20px 32px 0}}
+.stat-cell{{background:#fff;padding:12px 16px;text-align:center}}
+.stat-cell .label{{font-size:.7rem;color:#64748b;text-transform:uppercase;letter-spacing:.03em;margin-bottom:2px}}
+.stat-cell .val{{font-size:1.05rem;font-weight:700;color:#0f172a;font-variant-numeric:tabular-nums}}
+.stat-cell .val.green{{color:#16a34a}}.stat-cell .val.red{{color:#dc2626}}.stat-cell .val.blue{{color:#2563eb}}
 
-  /* Tabs */
-  .tab-bar {{ background: #1e293b; border-bottom: 1px solid #334155;
-              display: flex; gap: 0; padding: 0 32px; }}
-  .tab {{ padding: 14px 20px; cursor: pointer; font-size: 0.875rem; color: #94a3b8;
-          border-bottom: 2px solid transparent; transition: all .15s; }}
-  .tab:hover {{ color: #e2e8f0; }}
-  .tab.active {{ color: #60a5fa; border-bottom-color: #60a5fa; }}
+/* ── Tabs ──────────────────────────────────────────────── */
+.tab-bar{{background:#fff;border-bottom:1px solid #e2e8f0;display:flex;gap:0;padding:0 32px;position:sticky;top:0;z-index:10}}
+.tab{{padding:14px 20px;cursor:pointer;font-size:.8rem;font-weight:500;color:#64748b;border-bottom:2px solid transparent;transition:all .15s;user-select:none;white-space:nowrap}}
+.tab:hover{{color:#0f172a}}.tab.active{{color:#7c3aed;border-bottom-color:#7c3aed;font-weight:600}}
 
-  /* Content */
-  .content {{ padding: 28px 32px; max-width: 1400px; margin: 0 auto; }}
-  .panel {{ display: none; }}
-  .panel.active {{ display: block; }}
+/* ── Content ───────────────────────────────────────────── */
+.content{{padding:24px 32px;max-width:1400px;margin:0 auto}}
+.panel{{display:none}}.panel.active{{display:block}}
+.section-title{{font-size:1.1rem;font-weight:700;color:#0f172a;margin:24px 0 12px;display:flex;align-items:center;gap:8px}}
+.section-title:first-child{{margin-top:0}}
 
-  /* Charts */
-  .chart-card {{ background: #1e293b; border: 1px solid #334155; border-radius: 12px;
-                 padding: 20px; margin-bottom: 20px; }}
-  .chart-title {{ font-size: 0.9rem; font-weight: 600; color: #cbd5e1; margin-bottom: 12px; }}
+/* ── Chart Card ────────────────────────────────────────── */
+.card{{background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:20px;margin-bottom:20px}}
+.card-title{{font-size:.85rem;font-weight:600;color:#334155;margin-bottom:12px}}
 
-  /* Stats table */
-  .stats-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }}
-  .stats-table {{ background: #1e293b; border: 1px solid #334155; border-radius: 12px;
-                  overflow: hidden; }}
-  .stats-table table {{ width: 100%; border-collapse: collapse; }}
-  .stats-table td {{ padding: 10px 16px; font-size: 0.875rem; border-bottom: 1px solid #1e293b; }}
-  .stats-table tr:last-child td {{ border-bottom: none; }}
-  .stats-table tr:nth-child(even) {{ background: #0f172a44; }}
-  .stat-label {{ color: #94a3b8; width: 60%; }}
-  .stat-value {{ color: #e2e8f0; font-weight: 600; text-align: right; }}
+/* ── Tables ────────────────────────────────────────────── */
+.tbl{{width:100%;border-collapse:collapse;font-size:.8rem;font-variant-numeric:tabular-nums}}
+.tbl th{{background:#f8fafc;color:#64748b;font-weight:600;text-transform:uppercase;letter-spacing:.03em;font-size:.7rem;padding:10px 14px;text-align:left;border-bottom:2px solid #e2e8f0;position:sticky;top:0}}
+.tbl td{{padding:8px 14px;border-bottom:1px solid #f1f5f9}}
+.tbl td.val,.tbl th.val{{text-align:right}}
+.tbl td.yr{{font-weight:600}}
+.tbl tr:hover{{background:#f8fafc}}
+.tbl .section-row{{background:#f1f5f9}}
+.tbl .section-row td{{font-weight:700;font-size:.8rem;color:#475569;padding:12px 14px;border-bottom:2px solid #e2e8f0}}
 
-  /* Allocation legend */
-  .alloc-legend {{ display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }}
-  .alloc-chip {{ display: flex; align-items: center; gap: 6px; font-size: 0.8rem; }}
-  .alloc-dot {{ width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }}
+/* ── Two Column Grid ───────────────────────────────────── */
+.grid-2{{display:grid;grid-template-columns:1fr 1fr;gap:20px}}
+@media(max-width:900px){{.grid-2{{grid-template-columns:1fr}}}}
+
+/* ── Scrollable table wrapper ──────────────────────────── */
+.tbl-wrap{{max-height:600px;overflow-y:auto;overflow-x:auto;border:1px solid #e2e8f0;border-radius:8px}}
 </style>
 </head>
 <body>
 
-<!-- Header -->
-<div class="header">
-  <div>
-    <h1>TQQQ Portfolio Strategy</h1>
-    <div class="sub">
-      35% TQQQ &nbsp;·&nbsp; 30% BTAL &nbsp;·&nbsp; 15% GLD &nbsp;·&nbsp; 15% XLP &nbsp;·&nbsp; 5% CURE
-      &nbsp;&nbsp;|&nbsp;&nbsp;
-      Annual Rebalance &nbsp;·&nbsp;
-      {eq_dates[0] if eq_dates else ''} → {eq_dates[-1] if eq_dates else ''}
-    </div>
-  </div>
-  <div class="kpis">
-    <div class="kpi"><div class="kpi-val green">{statistics.get("Net Profit","")}</div><div class="kpi-label">Net Profit</div></div>
-    <div class="kpi"><div class="kpi-val green">{statistics.get("Compounding Annual Return","")}</div><div class="kpi-label">CAGR</div></div>
-    <div class="kpi"><div class="kpi-val blue">{statistics.get("Sharpe Ratio","")}</div><div class="kpi-label">Sharpe</div></div>
-    <div class="kpi"><div class="kpi-val amber">{statistics.get("Drawdown","")}</div><div class="kpi-label">Max Drawdown</div></div>
-    <div class="kpi"><div class="kpi-val blue">{rt_stats.get("Equity","")}</div><div class="kpi-label">End Equity</div></div>
+<!-- ═══ Header ═══ -->
+<div class="hdr">
+  <h1>Results <span>({years_span} years: {date_start} - {date_end})</span></h1>
+  <div class="sub">
+    <span class="badge badge-purple">35% TQQQ + 30% BTAL + 15% GLD + 15% XLP + 5% CURE</span>
+    <span class="badge badge-green">Annual Rebalance</span>
   </div>
 </div>
 
-<!-- Tabs -->
+<!-- ═══ Comparison Statistics Table ═══ -->
+<div style="padding:20px 32px 0">
+<div class="section-title" style="margin-top:0">Statistics
+  <span style="font-size:.75rem;font-weight:400;color:#64748b;margin-left:12px">Initial Investment: {fmt_dollar(start_eq)}</span>
+</div>
+<div class="tbl-wrap" style="max-height:none">
+<table class="tbl">
+<thead><tr>
+  <th>Name</th>
+  <th class="val">Ending Value</th>
+  <th class="val">Cumul. Return</th>
+  <th class="val">CAGR</th>
+  <th class="val">Max DD</th>
+  <th class="val">Avg DD</th>
+  <th class="val">Longest DD</th>
+  <th class="val">Volatility</th>
+  <th class="val">Sharpe</th>
+  <th class="val">Sortino</th>
+  <th class="val">Calmar</th>
+  <th class="val">Ulcer Idx</th>
+  <th class="val">UPI</th>
+  <th class="val">Div. Ratio</th>
+  <th class="val">Beta</th>
+</tr></thead>
+<tbody>
+<tr style="background:#f5f3ff">
+  <td style="font-weight:600;color:#7c3aed">35tqqq+30btal+15gld+15xlp+5cure</td>
+  <td class="val">{fmt_dollar(comp_strat_stats.get('end_val',0))}</td>
+  <td class="val">{comp_strat_stats.get('cumul_ret',0):.2f}%</td>
+  <td class="val">{comp_strat_stats.get('cagr',0):.2f}%</td>
+  <td class="val">{comp_strat_stats.get('max_dd',0):.2f}%</td>
+  <td class="val">{comp_strat_stats.get('avg_dd',0):.2f}%</td>
+  <td class="val">{comp_strat_stats.get('longest_dd_yrs',0):.2f} yrs</td>
+  <td class="val">{comp_strat_stats.get('volatility',0):.2f}%</td>
+  <td class="val">{comp_strat_stats.get('sharpe',0):.2f}</td>
+  <td class="val">{comp_strat_stats.get('sortino',0):.2f}</td>
+  <td class="val">{comp_strat_stats.get('calmar',0):.2f}</td>
+  <td class="val">{comp_strat_stats.get('ulcer',0):.2f}</td>
+  <td class="val">{comp_strat_stats.get('upi',0):.2f}</td>
+  <td class="val">{dr_strat:.2f}</td>
+  <td class="val">{comp_strat_stats.get('beta',0):.2f}</td>
+</tr>
+<tr>
+  <td style="font-weight:600;color:#f59e0b">100% SPY</td>
+  <td class="val">{fmt_dollar(comp_spy_stats.get('end_val',0))}</td>
+  <td class="val">{comp_spy_stats.get('cumul_ret',0):.2f}%</td>
+  <td class="val">{comp_spy_stats.get('cagr',0):.2f}%</td>
+  <td class="val">{comp_spy_stats.get('max_dd',0):.2f}%</td>
+  <td class="val">{comp_spy_stats.get('avg_dd',0):.2f}%</td>
+  <td class="val">{comp_spy_stats.get('longest_dd_yrs',0):.2f} yrs</td>
+  <td class="val">{comp_spy_stats.get('volatility',0):.2f}%</td>
+  <td class="val">{comp_spy_stats.get('sharpe',0):.2f}</td>
+  <td class="val">{comp_spy_stats.get('sortino',0):.2f}</td>
+  <td class="val">{comp_spy_stats.get('calmar',0):.2f}</td>
+  <td class="val">{comp_spy_stats.get('ulcer',0):.2f}</td>
+  <td class="val">{comp_spy_stats.get('upi',0):.2f}</td>
+  <td class="val">1.00</td>
+  <td class="val">{comp_spy_stats.get('beta',0):.2f}</td>
+</tr>
+<tr>
+  <td style="font-weight:600;color:#06b6d4">100% QQQ</td>
+  <td class="val">{fmt_dollar(comp_qqq_stats.get('end_val',0))}</td>
+  <td class="val">{comp_qqq_stats.get('cumul_ret',0):.2f}%</td>
+  <td class="val">{comp_qqq_stats.get('cagr',0):.2f}%</td>
+  <td class="val">{comp_qqq_stats.get('max_dd',0):.2f}%</td>
+  <td class="val">{comp_qqq_stats.get('avg_dd',0):.2f}%</td>
+  <td class="val">{comp_qqq_stats.get('longest_dd_yrs',0):.2f} yrs</td>
+  <td class="val">{comp_qqq_stats.get('volatility',0):.2f}%</td>
+  <td class="val">{comp_qqq_stats.get('sharpe',0):.2f}</td>
+  <td class="val">{comp_qqq_stats.get('sortino',0):.2f}</td>
+  <td class="val">{comp_qqq_stats.get('calmar',0):.2f}</td>
+  <td class="val">{comp_qqq_stats.get('ulcer',0):.2f}</td>
+  <td class="val">{comp_qqq_stats.get('upi',0):.2f}</td>
+  <td class="val">1.00</td>
+  <td class="val">{comp_qqq_stats.get('beta',0):.2f}</td>
+</tr>
+<tr>
+  <td style="font-weight:600;color:#22c55e">50% BTAL + 50% TQQQ</td>
+  <td class="val">{fmt_dollar(comp_bt50_stats.get('end_val',0))}</td>
+  <td class="val">{comp_bt50_stats.get('cumul_ret',0):.2f}%</td>
+  <td class="val">{comp_bt50_stats.get('cagr',0):.2f}%</td>
+  <td class="val">{comp_bt50_stats.get('max_dd',0):.2f}%</td>
+  <td class="val">{comp_bt50_stats.get('avg_dd',0):.2f}%</td>
+  <td class="val">{comp_bt50_stats.get('longest_dd_yrs',0):.2f} yrs</td>
+  <td class="val">{comp_bt50_stats.get('volatility',0):.2f}%</td>
+  <td class="val">{comp_bt50_stats.get('sharpe',0):.2f}</td>
+  <td class="val">{comp_bt50_stats.get('sortino',0):.2f}</td>
+  <td class="val">{comp_bt50_stats.get('calmar',0):.2f}</td>
+  <td class="val">{comp_bt50_stats.get('ulcer',0):.2f}</td>
+  <td class="val">{comp_bt50_stats.get('upi',0):.2f}</td>
+  <td class="val">{dr_bt50:.2f}</td>
+  <td class="val">{comp_bt50_stats.get('beta',0):.2f}</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<!-- ═══ Tabs ═══ -->
 <div class="tab-bar">
-  <div class="tab active" onclick="showTab(0, this)">Equity Curve</div>
-  <div class="tab" onclick="showTab(1, this)">Drawdown</div>
-  <div class="tab" onclick="showTab(2, this)">Annual Returns</div>
-  <div class="tab" onclick="showTab(3, this)">Allocation</div>
-  <div class="tab" onclick="showTab(4, this)">Orders</div>
-  <div class="tab" onclick="showTab(5, this)">Statistics</div>
+  <div class="tab active" onclick="showTab(0,this)">SUMMARY</div>
+  <div class="tab" onclick="showTab(1,this)">METRICS</div>
+  <div class="tab" onclick="showTab(2,this)">RETURNS</div>
+  <div class="tab" onclick="showTab(3,this)">DRAWDOWN</div>
+  <div class="tab" onclick="showTab(4,this)">ALLOCATION</div>
 </div>
 
 <div class="content">
 
-  <!-- Panel 0: Equity Curve -->
-  <div class="panel active" id="panel-0">
-    <div class="chart-card">
-      <div class="chart-title">Strategy Equity vs SPY Benchmark (normalised to $100,000 start)</div>
-      <div id="chart-equity" style="height:460px;"></div>
-    </div>
+<!-- ═══════════════════════════════════════════════════════
+     SUMMARY
+     ═══════════════════════════════════════════════════════ -->
+<div class="panel active" id="p0">
+  <div class="section-title">Performance
+    <label style="font-size:.75rem;font-weight:400;color:#64748b;margin-left:auto;cursor:pointer;display:flex;align-items:center;gap:4px">
+      <input type="checkbox" id="logToggle" onchange="toggleLog()"> Logarithmic scale
+    </label>
   </div>
+  <div class="card"><div id="ch-equity" style="height:420px"></div></div>
 
-  <!-- Panel 1: Drawdown -->
-  <div class="panel" id="panel-1">
-    <div class="chart-card">
-      <div class="chart-title">Equity Drawdown (%)</div>
-      <div id="chart-drawdown" style="height:400px;"></div>
-    </div>
-  </div>
+  <div class="section-title">Drawdown</div>
+  <div class="card"><div id="ch-dd-summary" style="height:280px"></div></div>
 
-  <!-- Panel 2: Annual Returns -->
-  <div class="panel" id="panel-2">
-    <div class="chart-card">
-      <div class="chart-title">Annual Returns (%)</div>
-      <div id="chart-annual" style="height:400px;"></div>
-    </div>
-  </div>
+  <div class="section-title">Annual Returns Bar Chart</div>
+  <div class="card"><div id="ch-ann-bar" style="height:300px"></div></div>
+</div>
 
-  <!-- Panel 3: Allocation -->
-  <div class="panel" id="panel-3">
-    <div class="chart-card">
-      <div class="chart-title">Portfolio Allocation Over Time (% of portfolio)</div>
-      <div id="chart-alloc" style="height:420px;"></div>
-    </div>
-  </div>
+<!-- ═══════════════════════════════════════════════════════
+     METRICS
+     ═══════════════════════════════════════════════════════ -->
+<div class="panel" id="p1">
+  <div class="section-title">Risk and Return Metrics</div>
+  <div class="tbl-wrap"><table class="tbl">
+    <thead><tr><th>Metric</th><th class="val">Strategy</th></tr></thead>
+    <tbody>{build_metrics_html()}</tbody>
+  </table></div>
+</div>
 
-  <!-- Panel 4: Orders -->
-  <div class="panel" id="panel-4">
-    <div class="chart-card">
-      <div class="chart-title">Equity Curve with Trade Events</div>
-      <div id="chart-orders" style="height:420px;"></div>
-    </div>
-  </div>
+<!-- ═══════════════════════════════════════════════════════
+     RETURNS
+     ═══════════════════════════════════════════════════════ -->
+<div class="panel" id="p2">
+  <div class="section-title">Annual Returns Histogram</div>
+  <div class="card"><div id="ch-hist" style="height:300px"></div></div>
 
-  <!-- Panel 5: Statistics -->
-  <div class="panel" id="panel-5">
-    <div class="stats-grid">
-      <div class="stats-table">
-        <table>
-          {stat_rows_html}
-        </table>
-      </div>
+  <div class="grid-2">
+    <div>
+      <div class="section-title">Summary Statistics (Daily)</div>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr><th>Statistic</th><th class="val">Value</th></tr></thead>
+        <tbody>{build_dist_table()}</tbody>
+      </table></div>
+    </div>
+    <div>
+      <div class="section-title">Annual Returns Table</div>
+      <div class="tbl-wrap"><table class="tbl">
+        <thead><tr>
+          <th>Year</th><th class="val">Strategy</th><th class="val">Balance</th>
+          <th class="val">SPY</th><th class="val">Balance</th>
+        </tr></thead>
+        <tbody>{build_annual_table_html()}</tbody>
+      </table></div>
     </div>
   </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════
+     DRAWDOWN
+     ═══════════════════════════════════════════════════════ -->
+<div class="panel" id="p3">
+  <div class="section-title">Equity Drawdown</div>
+  <div class="card"><div id="ch-dd-full" style="height:400px"></div></div>
+
+  <div class="section-title">Underwater Plot (Rolling Returns %)</div>
+  <div class="card"><div id="ch-rolling" style="height:300px"></div></div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════
+     ALLOCATION
+     ═══════════════════════════════════════════════════════ -->
+<div class="panel" id="p4">
+  <div class="section-title">Portfolio Allocation Over Time</div>
+  <div class="card"><div id="ch-alloc" style="height:420px"></div></div>
+</div>
 
 </div><!-- /content -->
 
+<!-- ═══════════════════════════════════════════════════════
+     JAVASCRIPT
+     ═══════════════════════════════════════════════════════ -->
 <script>
-const LAYOUT_BASE = {{
-  paper_bgcolor: 'transparent',
-  plot_bgcolor:  '#0f172a',
-  font:  {{ color: '#94a3b8', size: 12 }},
-  xaxis: {{ gridcolor: '#1e3a5f', zeroline: false, linecolor: '#334155' }},
-  yaxis: {{ gridcolor: '#1e3a5f', zeroline: false, linecolor: '#334155' }},
-  legend: {{ bgcolor: 'transparent', bordercolor: 'transparent' }},
-  margin: {{ t: 20, r: 20, b: 50, l: 70 }},
-  hovermode: 'x unified',
-  hoverlabel: {{ bgcolor: '#1e293b', bordercolor: '#334155', font: {{ color: '#e2e8f0' }} }},
+const L = {{
+  paper_bgcolor:'transparent', plot_bgcolor:'#fff',
+  font:{{family:'Inter,system-ui,sans-serif',color:'#475569',size:12}},
+  xaxis:{{gridcolor:'#f1f5f9',zeroline:false,linecolor:'#e2e8f0'}},
+  yaxis:{{gridcolor:'#f1f5f9',zeroline:false,linecolor:'#e2e8f0',title:{{standoff:20}}}},
+  legend:{{bgcolor:'transparent',bordercolor:'transparent',orientation:'h',y:1.08,x:0.5,xanchor:'center'}},
+  margin:{{t:30,r:20,b:50,l:90}},
+  hovermode:'x unified',
+  hoverlabel:{{bgcolor:'#fff',bordercolor:'#e2e8f0',font:{{color:'#1e293b'}}}},
+}};
+const C = {{responsive:true,displayModeBar:true,displaylogo:false,modeBarButtonsToRemove:['lasso2d','select2d']}};
+
+/* ── Shared data arrays (defined once, referenced everywhere) ── */
+const D = {j(eq_dates)};
+const V_strat = {j(eq_vals)};
+const V_spy   = {j(comp_spy_eq)};
+const V_qqq   = {j(comp_qqq_eq)};
+const V_bt50  = {j(comp_bt50_eq)};
+const DD_strat = {j(dd_strat)};
+const DD_spy   = {j(dd_spy)};
+const DD_qqq   = {j(dd_qqq)};
+const DD_bt50  = {j(dd_bt50)};
+
+/* ── DD annotation helpers ── */
+function computeDDSpans(dates, vals, i0, i1) {{
+  let peak=vals[i0], peakIdx=i0;
+  let maxDD=0, maxPeakIdx=i0, maxTroughIdx=i0;
+  let longestDays=0, longestStart=i0, longestEnd=i0;
+  let curStart=i0, curDays=0;
+  for(let i=i0;i<=i1;i++) {{
+    if(vals[i]>=peak) {{ peak=vals[i]; peakIdx=i; curDays=0; curStart=i; }}
+    const dd=(peak-vals[i])/peak;
+    if(dd>0) {{ curDays++; if(curDays>longestDays){{longestDays=curDays;longestStart=curStart;longestEnd=i;}} }}
+    if(dd>maxDD) {{ maxDD=dd; maxPeakIdx=peakIdx; maxTroughIdx=i; }}
+  }}
+  let maxRecov=i1;
+  const pv=vals[maxPeakIdx];
+  for(let i=maxTroughIdx+1;i<=i1;i++) if(vals[i]>=pv){{maxRecov=i;break;}}
+  return {{
+    maxDD:(maxDD*100).toFixed(2),
+    maxPeakDate:dates[maxPeakIdx],maxTroughDate:dates[maxTroughIdx],maxRecovDate:dates[maxRecov],
+    maxPeakVal:vals[maxPeakIdx],maxTroughVal:vals[maxTroughIdx],
+    longestStartDate:dates[longestStart],longestEndDate:dates[longestEnd],
+    longestYrs:(longestDays/252).toFixed(2),
+  }};
+}}
+
+let _ddUpdating=false;
+function updateDDAnnotations(startDate, endDate) {{
+  if(_ddUpdating) return;
+  _ddUpdating=true;
+  let i0=0, i1=D.length-1;
+  if(startDate) for(let i=0;i<D.length;i++) if(D[i]>=startDate){{i0=i;break;}}
+  if(endDate) for(let i=D.length-1;i>=0;i--) if(D[i]<=endDate){{i1=i;break;}}
+  const s=computeDDSpans(D,V_strat,i0,i1);
+  Plotly.relayout('ch-equity',{{
+    shapes:[
+      {{type:'rect',xref:'x',yref:'paper',x0:s.maxPeakDate,x1:s.maxRecovDate,y0:0,y1:1,
+        fillcolor:'rgba(239,68,68,0.08)',line:{{width:0}},layer:'below'}},
+      {{type:'rect',xref:'x',yref:'paper',x0:s.longestStartDate,x1:s.longestEndDate,y0:0,y1:1,
+        fillcolor:'rgba(59,130,246,0.06)',line:{{width:0}},layer:'below'}},
+      {{type:'line',xref:'x',yref:'y',x0:s.maxPeakDate,y0:s.maxPeakVal,x1:s.maxTroughDate,y1:s.maxTroughVal,
+        line:{{color:'#ef4444',width:2,dash:'dot'}}}},
+    ],
+    annotations:[
+      {{x:s.maxTroughDate,y:s.maxTroughVal,xref:'x',yref:'y',
+        text:'Max DD: -'+s.maxDD+'%',showarrow:true,arrowhead:2,arrowcolor:'#ef4444',
+        font:{{size:11,color:'#dc2626'}},bgcolor:'#fff',bordercolor:'#fca5a5',borderpad:3,ax:40,ay:-30}},
+      {{x:s.longestEndDate,y:0.02,xref:'x',yref:'paper',
+        text:'Longest DD: '+s.longestYrs+' yrs',showarrow:false,
+        font:{{size:10,color:'#2563eb'}},bgcolor:'#eff6ff',bordercolor:'#93c5fd',borderpad:3}},
+    ]
+  }}).then(()=>{{ _ddUpdating=false; }}).catch(()=>{{ _ddUpdating=false; }});
+}}
+
+function toggleLog(){{
+  const isLog=document.getElementById('logToggle').checked;
+  Plotly.relayout('ch-equity',{{'yaxis.type':isLog?'log':'linear'}});
+}}
+
+/* ── Lazy chart rendering (only render when tab first shown) ── */
+const rendered = new Set();
+const ddRange = {_dd_range_json};
+
+function renderChart(id) {{
+  if(rendered.has(id)) return;
+  rendered.add(id);
+
+  if(id==='ch-equity') {{
+    Plotly.newPlot('ch-equity',[
+      {{x:D,y:V_strat,name:'Strategy',type:'scatter',mode:'lines',line:{{color:'#7c3aed',width:2.5}}}},
+      {{x:D,y:V_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1.5}}}},
+      {{x:D,y:V_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1.5}}}},
+      {{x:D,y:V_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1.5}}}},
+    ],{{...L,yaxis:{{...L.yaxis,title:'Portfolio Value ($)',tickformat:'$,.0f'}}}},C);
+    updateDDAnnotations(null,null);
+    document.getElementById('ch-equity').on('plotly_relayout',function(ev){{
+      let x0=null,x1=null;
+      if(ev['xaxis.range[0]']) x0=ev['xaxis.range[0]'].substring(0,10);
+      if(ev['xaxis.range[1]']) x1=ev['xaxis.range[1]'].substring(0,10);
+      if(ev['xaxis.autorange']){{x0=null;x1=null;}}
+      updateDDAnnotations(x0,x1);
+    }});
+  }}
+  else if(id==='ch-dd-summary') {{
+    Plotly.newPlot('ch-dd-summary',[
+      {{x:D,y:DD_strat,name:'Strategy',type:'scatter',mode:'lines',line:{{color:'#7c3aed',width:1.5}},fill:'tozeroy',fillcolor:'rgba(124,58,237,0.08)'}},
+      {{x:D,y:DD_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1}}}},
+      {{x:D,y:DD_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1}}}},
+      {{x:D,y:DD_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1}}}},
+    ],{{...L,yaxis:{{...L.yaxis,title:'Drawdown',tickformat:'.1f',ticksuffix:'%',range:ddRange}},margin:{{t:10,r:20,b:40,l:90}}}},C);
+  }}
+  else if(id==='ch-ann-bar') {{
+    Plotly.newPlot('ch-ann-bar',[
+      {{x:{j(ann_years)},y:{j(ann_strat)},name:'Strategy',type:'bar',marker:{{color:'#7c3aed'}},opacity:0.9}},
+      {{x:{j(ann_years)},y:{j(comp_spy_ann)},name:'100% SPY',type:'bar',marker:{{color:'#f59e0b'}},opacity:0.8}},
+      {{x:{j(ann_years)},y:{j(comp_qqq_ann)},name:'100% QQQ',type:'bar',marker:{{color:'#06b6d4'}},opacity:0.7}},
+      {{x:{j(ann_years)},y:{j(comp_bt50_ann)},name:'50%BTAL+50%TQQQ',type:'bar',marker:{{color:'#22c55e'}},opacity:0.7}},
+    ],{{...L,barmode:'group',yaxis:{{...L.yaxis,title:'Return (%)',ticksuffix:'%'}},margin:{{t:30,r:20,b:50,l:90}}}},C);
+  }}
+  else if(id==='ch-hist') {{
+    Plotly.newPlot('ch-hist',[
+      {{x:{j(ann_strat)},type:'histogram',name:'Strategy',marker:{{color:'#7c3aed'}},xbins:{{size:5}},opacity:0.8}},
+      {{x:{j(ann_bm)},type:'histogram',name:'S&P 500',marker:{{color:'#f59e0b'}},xbins:{{size:5}},opacity:0.6}},
+    ],{{...L,barmode:'overlay',xaxis:{{...L.xaxis,title:'Annual Return (%)'}},yaxis:{{...L.yaxis,title:'Frequency'}}}},C);
+  }}
+  else if(id==='ch-dd-full') {{
+    Plotly.newPlot('ch-dd-full',[
+      {{x:D,y:DD_strat,name:'Strategy',type:'scatter',mode:'lines',line:{{color:'#7c3aed',width:1.5}},fill:'tozeroy',fillcolor:'rgba(124,58,237,0.08)'}},
+      {{x:D,y:DD_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1}}}},
+      {{x:D,y:DD_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1}}}},
+      {{x:D,y:DD_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1}}}},
+    ],{{...L,yaxis:{{...L.yaxis,title:'Drawdown',tickformat:'.1f',ticksuffix:'%',range:ddRange}}}},C);
+  }}
+  else if(id==='ch-rolling') {{
+    const ma=[];
+    for(let i=0;i<retVals.length;i++){{
+      const s=Math.max(0,i-29);
+      const sl=retVals.slice(s,i+1);
+      ma.push(sl.reduce((a,b)=>a+b,0)/sl.length);
+    }}
+    Plotly.newPlot('ch-rolling',[
+      {{x:retDates,y:ma,name:'30-day Avg Return',type:'scatter',mode:'lines',
+        line:{{color:'#7c3aed',width:1.5}},fill:'tozeroy',fillcolor:'rgba(124,58,237,0.05)'}},
+    ],{{...L,yaxis:{{...L.yaxis,title:'Avg Daily Return (%)',ticksuffix:'%'}},showlegend:false}},C);
+  }}
+  else if(id==='ch-alloc') {{
+    Plotly.newPlot('ch-alloc',[{margin_traces_js}],
+      {{...L,yaxis:{{...L.yaxis,title:'Weight (%)',ticksuffix:'%',range:[0,105]}}}},C);
+  }}
+}}
+
+/* ── Chart IDs per tab panel ── */
+const tabCharts = {{
+  0: ['ch-equity','ch-dd-summary','ch-ann-bar'],
+  1: [],
+  2: ['ch-hist'],
+  3: ['ch-dd-full','ch-rolling'],
+  4: ['ch-alloc'],
 }};
 
-const CONFIG = {{ responsive: true, displayModeBar: true, displaylogo: false }};
+const retDates={j(ret_dates)};
+const retVals={j(ret_vals)};
 
-// --- Equity Curve ---
-Plotly.newPlot('chart-equity', [
-  {{
-    x: {j(eq_dates)},
-    y: {j(eq_vals)},
-    name: 'Strategy',
-    type: 'scatter',
-    mode: 'lines',
-    line: {{ color: '#60a5fa', width: 2 }},
-    fill: 'tonexty',
-    fillcolor: 'rgba(96,165,250,0.06)',
-  }},
-  {{
-    x: {j(bm_dates)},
-    y: {j(bm_vals)},
-    name: 'SPY (normalised)',
-    type: 'scatter',
-    mode: 'lines',
-    line: {{ color: '#f97316', width: 1.5, dash: 'dot' }},
-  }},
-], {{...LAYOUT_BASE,
-  yaxis: {{ ...LAYOUT_BASE.yaxis, title: 'Portfolio Value ($)', tickformat: '$,.0f' }},
-}}, CONFIG);
-
-// --- Drawdown ---
-Plotly.newPlot('chart-drawdown', [
-  {{
-    x: {j(dd_dates)},
-    y: {j(dd_vals)},
-    name: 'Drawdown',
-    type: 'scatter',
-    mode: 'lines',
-    line: {{ color: '#f87171', width: 1.5 }},
-    fill: 'tozeroy',
-    fillcolor: 'rgba(248,113,113,0.15)',
-  }},
-], {{...LAYOUT_BASE,
-  yaxis: {{ ...LAYOUT_BASE.yaxis, title: 'Drawdown (%)', autorange: 'reversed',
-            tickformat: '.1f', ticksuffix: '%' }},
-}}, CONFIG);
-
-// --- Annual Returns ---
-Plotly.newPlot('chart-annual', [
-  {{
-    x: {j(ann_years)},
-    y: {j(ann_rets)},
-    name: 'Annual Return',
-    type: 'bar',
-    marker: {{ color: {j(ann_colors)} }},
-    text: {j([f"{r:+.1f}%" for r in ann_rets])},
-    textposition: 'outside',
-    textfont: {{ size: 11 }},
-  }},
-], {{...LAYOUT_BASE,
-  yaxis: {{ ...LAYOUT_BASE.yaxis, title: 'Return (%)', ticksuffix: '%' }},
-  showlegend: false,
-}}, CONFIG);
-
-// --- Allocation ---
-Plotly.newPlot('chart-alloc', [
-  {margin_traces_js}
-], {{...LAYOUT_BASE,
-  yaxis: {{ ...LAYOUT_BASE.yaxis, title: 'Weight (%)', ticksuffix: '%', range: [0, 105] }},
-  showlegend: true,
-}}, CONFIG);
-
-// --- Orders on equity ---
-Plotly.newPlot('chart-orders', [
-  {{
-    x: {j(eq_dates)},
-    y: {j(eq_vals)},
-    name: 'Equity',
-    type: 'scatter',
-    mode: 'lines',
-    line: {{ color: '#60a5fa', width: 2 }},
-  }},
-  {{
-    x: {j(fill_dates)},
-    y: (function() {{
-      // Snap fill marker to equity curve value on that date
-      const eqMap = {{}};
-      {j(eq_dates)}.forEach((d,i) => eqMap[d] = {j(eq_vals)}[i]);
-      return {j(fill_dates)}.map(d => eqMap[d] ?? null);
-    }})(),
-    name: 'Trades',
-    type: 'scatter',
-    mode: 'markers',
-    marker: {{
-      color: {j(fill_colors)},
-      size: 8,
-      symbol: 'circle',
-      line: {{ width: 1, color: '#0f172a' }},
-    }},
-    text: {j(fill_text)},
-    hoverinfo: 'text+x',
-  }},
-], {{...LAYOUT_BASE,
-  yaxis: {{ ...LAYOUT_BASE.yaxis, title: 'Portfolio Value ($)', tickformat: '$,.0f' }},
-}}, CONFIG);
-
-// --- Tab switching ---
-const panels = document.querySelectorAll('.panel');
-function showTab(idx, el) {{
-  panels.forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+/* ── Tab switching with lazy render ── */
+const panels=document.querySelectorAll('.panel');
+function showTab(idx,el){{
+  panels.forEach(p=>p.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
   panels[idx].classList.add('active');
   el.classList.add('active');
-  // Relayout so Plotly fills the container after display:block
-  ['chart-equity','chart-drawdown','chart-annual','chart-alloc','chart-orders']
-    .forEach(id => {{ try {{ Plotly.Plots.resize(id); }} catch(e) {{}} }});
+  // Lazy render charts for this tab
+  (tabCharts[idx]||[]).forEach(id=>{{
+    renderChart(id);
+    try{{Plotly.Plots.resize(id)}}catch(e){{}}
+  }});
 }}
+
+// Render initial tab (Summary) on load
+requestAnimationFrame(()=>{{ (tabCharts[0]||[]).forEach(renderChart); }});
 </script>
 </body>
 </html>
