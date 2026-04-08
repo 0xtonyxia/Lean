@@ -126,6 +126,219 @@ def simulate_rebalance_portfolio(
     return equity
 
 
+def _get_qqq_rv20(qqq_dates_sorted: list, qqq_by_date: dict, as_of: str) -> float:
+    """Realized vol (annualized %) of QQQ over last 20 trading days."""
+    prior = [qqq_by_date[d] for d in qqq_dates_sorted if d <= as_of]
+    if len(prior) < 21:
+        return 0
+    rets = [prior[i] / prior[i - 1] - 1 for i in range(-20, 0)]
+    mean_r = sum(rets) / len(rets)
+    var = sum((r - mean_r) ** 2 for r in rets) / len(rets)
+    return (var ** 0.5) * (252 ** 0.5) * 100
+
+
+def _get_weights(shares: dict, pxs: dict, tickers: list) -> dict:
+    """Current portfolio weight per ticker (%)."""
+    total = sum(shares.get(t, 0) * pxs.get(t, 0) for t in tickers)
+    if total <= 0:
+        return {t: 0 for t in tickers}
+    return {t: shares.get(t, 0) * pxs.get(t, 0) / total * 100 for t in tickers}
+
+
+def simulate_timing1(
+    all_prices: dict[str, dict[str, float]],
+    dates: list[str],
+    initial: float = 100_000,
+    rv_window: int = 20,
+    rv_threshold: float = 22.0,
+    check_months: int = 1,
+) -> tuple[list[float], list[dict]]:
+    """Timing1 (parameterized): RV > threshold → swap TQQQ to QQQ; else QQQ to TQQQ.
+
+    Args:
+        rv_window: number of trading days for realized vol (20 or 60)
+        rv_threshold: annualized vol % threshold (e.g. 22, 25, 20)
+        check_months: how often to check (1 = monthly, 3 = quarterly)
+
+    Fixed legs untouched between annual rebalances. Only the TQQQ/QQQ
+    position is swapped (same dollar value, different ticker).
+    Returns (equity_curve, rebalance_log).
+    """
+    base_weights = {"TQQQ": 0.35, "BTAL": 0.30, "GLD": 0.15, "XLP": 0.15, "CURE": 0.05}
+    all_tickers = list(base_weights.keys()) + ["QQQ"]
+
+    qqq_prices = all_prices.get("QQQ", {})
+    qqq_sorted = sorted(d for d in qqq_prices if d <= dates[-1])
+    qqq_map = {d: qqq_prices[d] for d in qqq_sorted}
+
+    def get_rv(as_of: str) -> float:
+        prior = [qqq_map[d] for d in qqq_sorted if d <= as_of]
+        if len(prior) < rv_window + 1:
+            return 0
+        rets = [prior[i] / prior[i - 1] - 1 for i in range(-rv_window, 0)]
+        m = sum(rets) / len(rets)
+        var = sum((r - m) ** 2 for r in rets) / len(rets)
+        return (var ** 0.5) * (252 ** 0.5) * 100
+
+    equity, log = [], []
+    shares = {}
+    last_rebal_year = None
+    last_check_month = None
+    months_since_check = 0
+
+    for d in dates:
+        pxs = {}
+        missing = False
+        for t in all_tickers:
+            px = all_prices.get(t, {}).get(d)
+            if px is None or px <= 0:
+                missing = True
+                break
+            pxs[t] = px
+        if missing:
+            equity.append(equity[-1] if equity else initial)
+            continue
+
+        year, month = int(d[:4]), d[:7]
+        first = not shares
+        need_annual = first or (last_rebal_year is not None and year > last_rebal_year)
+
+        new_month = (last_check_month is not None and month != last_check_month)
+        need_check = False
+        if first or need_annual:
+            need_check = False  # handled by annual
+        elif new_month:
+            months_since_check += 1
+            if months_since_check >= check_months:
+                need_check = True
+                months_since_check = 0
+            last_check_month = month
+
+        if need_annual:
+            total = sum(shares.get(t, 0) * pxs[t] for t in all_tickers) if shares else initial
+            before = _get_weights(shares, pxs, all_tickers) if shares else {}
+            shares = {}
+            for t, w in base_weights.items():
+                shares[t] = (total * w) / pxs[t]
+            shares["QQQ"] = 0
+            last_rebal_year = year
+            last_check_month = month
+            months_since_check = 0
+            after = _get_weights(shares, pxs, all_tickers)
+            log.append({"date": d, "type": "annual", "before": before, "after": after,
+                        "rv20": get_rv(d)})
+
+        elif need_check:
+            rv = get_rv(d)
+            before = _get_weights(shares, pxs, all_tickers)
+            if rv > rv_threshold:
+                tqqq_val = shares.get("TQQQ", 0) * pxs["TQQQ"]
+                if tqqq_val > 0:
+                    shares["QQQ"] = shares.get("QQQ", 0) + tqqq_val / pxs["QQQ"]
+                    shares["TQQQ"] = 0
+                    after = _get_weights(shares, pxs, all_tickers)
+                    log.append({"date": d, "type": "check", "action": "TQQQ->QQQ",
+                                "rv20": rv, "before": before, "after": after})
+            else:
+                qqq_val = shares.get("QQQ", 0) * pxs["QQQ"]
+                if qqq_val > 0:
+                    shares["TQQQ"] = shares.get("TQQQ", 0) + qqq_val / pxs["TQQQ"]
+                    shares["QQQ"] = 0
+                    after = _get_weights(shares, pxs, all_tickers)
+                    log.append({"date": d, "type": "check", "action": "QQQ->TQQQ",
+                                "rv20": rv, "before": before, "after": after})
+
+        equity.append(sum(shares.get(t, 0) * pxs[t] for t in all_tickers))
+
+    return equity, log
+
+
+def simulate_timing2(
+    all_prices: dict[str, dict[str, float]],
+    dates: list[str],
+    initial: float = 100_000,
+) -> tuple[list[float], list[dict]]:
+    """Timing2: RV20 > 22% → 75% of TQQQ position to QQQ, keep 25% TQQQ.
+    Else → all QQQ back to TQQQ.
+
+    Fixed legs untouched between annual rebalances.
+    Returns (equity_curve, rebalance_log).
+    """
+    base_weights = {"TQQQ": 0.35, "BTAL": 0.30, "GLD": 0.15, "XLP": 0.15, "CURE": 0.05}
+    all_tickers = list(base_weights.keys()) + ["QQQ"]
+
+    qqq_prices = all_prices.get("QQQ", {})
+    qqq_sorted = sorted(d for d in qqq_prices if d <= dates[-1])
+    qqq_map = {d: qqq_prices[d] for d in qqq_sorted}
+
+    equity, log = [], []
+    shares = {}
+    last_rebal_year = None
+    last_check_month = None
+
+    for d in dates:
+        pxs = {}
+        missing = False
+        for t in all_tickers:
+            px = all_prices.get(t, {}).get(d)
+            if px is None or px <= 0:
+                missing = True
+                break
+            pxs[t] = px
+        if missing:
+            equity.append(equity[-1] if equity else initial)
+            continue
+
+        year, month = int(d[:4]), d[:7]
+        first = not shares
+        need_annual = first or (last_rebal_year is not None and year > last_rebal_year)
+        need_monthly = first or (last_check_month is not None and month != last_check_month)
+
+        if need_annual:
+            total = sum(shares.get(t, 0) * pxs[t] for t in all_tickers) if shares else initial
+            before = _get_weights(shares, pxs, all_tickers) if shares else {}
+            shares = {}
+            for t, w in base_weights.items():
+                shares[t] = (total * w) / pxs[t]
+            shares["QQQ"] = 0
+            last_rebal_year = year
+            after = _get_weights(shares, pxs, all_tickers)
+            log.append({"date": d, "type": "annual", "before": before, "after": after,
+                        "rv20": _get_qqq_rv20(qqq_sorted, qqq_map, d)})
+            last_check_month = month
+
+        elif need_monthly:
+            rv20 = _get_qqq_rv20(qqq_sorted, qqq_map, d)
+            before = _get_weights(shares, pxs, all_tickers)
+            tqqq_val = shares.get("TQQQ", 0) * pxs["TQQQ"]
+            qqq_val = shares.get("QQQ", 0) * pxs["QQQ"]
+            attack_total = tqqq_val + qqq_val
+
+            if rv20 > 22:
+                # Target: 25% TQQQ + 75% QQQ of the attack leg
+                target_tqqq = attack_total * 0.25
+                target_qqq = attack_total * 0.75
+                if abs(tqqq_val - target_tqqq) > attack_total * 0.01:  # >1% drift
+                    shares["TQQQ"] = target_tqqq / pxs["TQQQ"] if pxs["TQQQ"] > 0 else 0
+                    shares["QQQ"] = target_qqq / pxs["QQQ"] if pxs["QQQ"] > 0 else 0
+                    after = _get_weights(shares, pxs, all_tickers)
+                    log.append({"date": d, "type": "monthly", "action": "→25%TQQQ+75%QQQ",
+                                "rv20": rv20, "before": before, "after": after})
+            else:
+                # All to TQQQ
+                if qqq_val > attack_total * 0.01:  # holding meaningful QQQ
+                    shares["TQQQ"] = attack_total / pxs["TQQQ"] if pxs["TQQQ"] > 0 else 0
+                    shares["QQQ"] = 0
+                    after = _get_weights(shares, pxs, all_tickers)
+                    log.append({"date": d, "type": "monthly", "action": "→100%TQQQ",
+                                "rv20": rv20, "before": before, "after": after})
+            last_check_month = month
+
+        equity.append(sum(shares.get(t, 0) * pxs[t] for t in all_tickers))
+
+    return equity, log
+
+
 def compute_stats(equity: list[float], dates: list[str]) -> dict:
     """Compute all portfolio statistics from an equity curve.
 
@@ -162,11 +375,14 @@ def compute_stats(equity: list[float], dates: list[str]) -> dict:
     cagr_val = ((end_val / start_val) ** (1 / years) - 1) * 100 if years > 0 else 0
     mwrr = cagr_val  # no external cashflows
 
-    # ── Daily returns ─────────────────────────────────────────
+    # ── Daily returns (skip non-trading days where return = 0) ──
     daily_rets = []
     for i in range(1, len(equity)):
         if equity[i - 1] > 0:
-            daily_rets.append(equity[i] / equity[i - 1] - 1)
+            r = equity[i] / equity[i - 1] - 1
+            if r == 0 and equity[i] == equity[i - 1]:
+                continue  # weekend/holiday carry-forward
+            daily_rets.append(r)
 
     n = len(daily_rets) if daily_rets else 1
     mean_r = sum(daily_rets) / n if daily_rets else 0
@@ -264,19 +480,29 @@ def compute_stats(equity: list[float], dates: list[str]) -> dict:
         "max_dd_recov_idx": max_dd_recov_idx,
         "longest_dd_start_idx": longest_dd_start_idx,
         "longest_dd_end_idx": longest_dd_end_idx,
+        "longest_dd_start": dates[longest_dd_start_idx] if longest_dd_start_idx < len(dates) else "",
+        "longest_dd_end": dates[longest_dd_end_idx] if longest_dd_end_idx < len(dates) else "",
     }
 
 
 def compute_beta(equity: list[float], bench_equity: list[float]) -> float:
-    """Compute beta of equity curve vs benchmark equity curve."""
+    """Compute beta of equity curve vs benchmark equity curve.
+
+    Skips days where both returns are exactly 0 (weekends/holidays
+    carried forward in the equity curve) to avoid diluting covariance.
+    """
     if len(equity) < 3 or len(bench_equity) < 3:
         return 0.0
     n = min(len(equity), len(bench_equity))
     r_a, r_b = [], []
     for i in range(1, n):
         if equity[i - 1] > 0 and bench_equity[i - 1] > 0:
-            r_a.append(equity[i] / equity[i - 1] - 1)
-            r_b.append(bench_equity[i] / bench_equity[i - 1] - 1)
+            ra = equity[i] / equity[i - 1] - 1
+            rb = bench_equity[i] / bench_equity[i - 1] - 1
+            if ra == 0 and rb == 0:
+                continue  # skip non-trading days
+            r_a.append(ra)
+            r_b.append(rb)
     if len(r_b) < 2:
         return 0.0
     mean_b = sum(r_b) / len(r_b)
@@ -344,7 +570,7 @@ def compute_diversification_ratio(
 # Build comparison portfolios
 # Use strategy date range
 _comp_prices = {
-    t: read_lean_daily(t) for t in ["SPY", "QQQ", "TQQQ", "BTAL"]
+    t: read_lean_daily(t) for t in ["SPY", "QQQ", "TQQQ", "BTAL", "BIL", "GLD", "XLP", "CURE"]
 }
 
 # ---------------------------------------------------------------------------
@@ -394,8 +620,19 @@ _eq_dates_raw, _eq_vals_raw = extract_ohlc(eq_series, "Equity")
 _seen = {}
 for d, v in zip(_eq_dates_raw, _eq_vals_raw):
     _seen[d] = v
-eq_dates = list(_seen.keys())
-eq_vals  = list(_seen.values())
+
+# Filter to trading days only (dates where SPY has a price) to avoid
+# weekend/holiday artifacts that break beta/volatility calculations
+_spy_prices_for_filter = _comp_prices.get("SPY", {})
+eq_dates, eq_vals = [], []
+for d in _seen:
+    if d in _spy_prices_for_filter:
+        eq_dates.append(d)
+        eq_vals.append(_seen[d])
+# If no SPY filter available, fall back to all dates
+if not eq_dates:
+    eq_dates = list(_seen.keys())
+    eq_vals  = list(_seen.values())
 
 bm_series = charts["Benchmark"]["series"]
 _bm_raw = {}
@@ -438,29 +675,56 @@ comp_qqq_eq   = simulate_buy_and_hold(_comp_prices.get("QQQ", {}), eq_dates, _in
 comp_bt50_eq  = simulate_rebalance_portfolio(
     {"BTAL": 0.50, "TQQQ": 0.50}, _comp_prices, eq_dates, _initial,
 )
+comp_t1_eq, t1_log     = simulate_timing1(_comp_prices, eq_dates, _initial, rv_window=20, rv_threshold=22, check_months=1)
+comp_t1_25_eq, t1_25_log = simulate_timing1(_comp_prices, eq_dates, _initial, rv_window=20, rv_threshold=25, check_months=1)
+comp_t1_20_eq, t1_20_log = simulate_timing1(_comp_prices, eq_dates, _initial, rv_window=20, rv_threshold=20, check_months=1)
+comp_t1_rv60_eq, t1_rv60_log = simulate_timing1(_comp_prices, eq_dates, _initial, rv_window=60, rv_threshold=22, check_months=3)
+comp_t2_eq, t2_log     = simulate_timing2(_comp_prices, eq_dates, _initial)
 
-comp_strat_stats = compute_stats(eq_vals, eq_dates)  # strategy from equity curve
+# Simulate strategy from raw price data (same method as comparison portfolios)
+# to avoid Lean equity curve timing artifacts that break beta/vol calculations
+_strat_weights = {"TQQQ": 0.35, "BTAL": 0.30, "GLD": 0.15, "XLP": 0.15, "CURE": 0.05}
+_all_strat_prices = {t: read_lean_daily(t) for t in _strat_weights}
+comp_strat_eq = simulate_rebalance_portfolio(_strat_weights, _all_strat_prices, eq_dates, _initial)
+
+comp_strat_stats = compute_stats(comp_strat_eq, eq_dates)  # from simulated equity
 comp_spy_stats   = compute_stats(comp_spy_eq, eq_dates)
 comp_qqq_stats   = compute_stats(comp_qqq_eq, eq_dates)
 comp_bt50_stats  = compute_stats(comp_bt50_eq, eq_dates)
+comp_t1_stats     = compute_stats(comp_t1_eq, eq_dates)
+comp_t1_25_stats  = compute_stats(comp_t1_25_eq, eq_dates)
+comp_t1_20_stats  = compute_stats(comp_t1_20_eq, eq_dates)
+comp_t1_rv60_stats = compute_stats(comp_t1_rv60_eq, eq_dates)
+comp_t2_stats     = compute_stats(comp_t2_eq, eq_dates)
 
 # Compute beta vs SPY for all portfolios
-comp_strat_stats["beta"] = compute_beta(eq_vals, comp_spy_eq)
-comp_spy_stats["beta"]   = 1.00
-comp_qqq_stats["beta"]   = compute_beta(comp_qqq_eq, comp_spy_eq)
-comp_bt50_stats["beta"]  = compute_beta(comp_bt50_eq, comp_spy_eq)
+comp_strat_stats["beta"]  = compute_beta(comp_strat_eq, comp_spy_eq)
+comp_spy_stats["beta"]    = 1.00
+comp_qqq_stats["beta"]    = compute_beta(comp_qqq_eq, comp_spy_eq)
+comp_bt50_stats["beta"]   = compute_beta(comp_bt50_eq, comp_spy_eq)
+comp_t1_stats["beta"]     = compute_beta(comp_t1_eq, comp_spy_eq)
+comp_t1_25_stats["beta"]  = compute_beta(comp_t1_25_eq, comp_spy_eq)
+comp_t1_20_stats["beta"]  = compute_beta(comp_t1_20_eq, comp_spy_eq)
+comp_t1_rv60_stats["beta"] = compute_beta(comp_t1_rv60_eq, comp_spy_eq)
+comp_t2_stats["beta"]     = compute_beta(comp_t2_eq, comp_spy_eq)
 
 # Excess annualized return vs SPY
 _spy_cagr = comp_spy_stats.get("cagr", 0)
 
 # Diversification ratios
-_strat_weights = {"TQQQ": 0.35, "BTAL": 0.30, "GLD": 0.15, "XLP": 0.15, "CURE": 0.05}
-_all_strat_prices = {t: read_lean_daily(t) for t in _strat_weights}
-dr_strat = compute_diversification_ratio(_strat_weights, _all_strat_prices, eq_dates)
-dr_bt50  = compute_diversification_ratio({"BTAL": 0.50, "TQQQ": 0.50}, _comp_prices, eq_dates)
+dr_strat   = compute_diversification_ratio(_strat_weights, _all_strat_prices, eq_dates)
+dr_bt50    = compute_diversification_ratio({"BTAL": 0.50, "TQQQ": 0.50}, _comp_prices, eq_dates)
+dr_t1 = dr_t1_25 = dr_t1_20 = dr_t1_rv60 = dr_t2 = 0.0  # timing: variable weights
 
 # Drawdown series for all portfolios (negative values, 0% at top)
-dd_strat = comp_strat_stats.get("dd_series", [])
+dd_strat   = comp_strat_stats.get("dd_series", [])
+dd_t1      = comp_t1_stats.get("dd_series", [])
+dd_t1_25   = comp_t1_25_stats.get("dd_series", [])
+dd_t1_20   = comp_t1_20_stats.get("dd_series", [])
+dd_t1_rv60 = comp_t1_rv60_stats.get("dd_series", [])
+dd_t2      = comp_t2_stats.get("dd_series", [])
+# Also replace equity values for charts with simulated (avoids Lean timing artifacts)
+eq_vals = comp_strat_eq
 dd_spy   = comp_spy_stats.get("dd_series", [])
 dd_qqq   = comp_qqq_stats.get("dd_series", [])
 dd_bt50  = comp_bt50_stats.get("dd_series", [])
@@ -471,13 +735,23 @@ _dd_min = min(
     min(dd_spy) if dd_spy else 0,
     min(dd_qqq) if dd_qqq else 0,
     min(dd_bt50) if dd_bt50 else 0,
+    min(dd_t1) if dd_t1 else 0,
+    min(dd_t1_25) if dd_t1_25 else 0,
+    min(dd_t1_20) if dd_t1_20 else 0,
+    min(dd_t1_rv60) if dd_t1_rv60 else 0,
+    min(dd_t2) if dd_t2 else 0,
 ) * 1.05
 _dd_range_json = j([round(_dd_min, 2), 2])
 
 # Also compute annual returns for comparison portfolios
 _, comp_spy_ann  = compute_annual_returns(eq_dates, comp_spy_eq) if comp_spy_eq else ([], [])
 _, comp_qqq_ann  = compute_annual_returns(eq_dates, comp_qqq_eq) if comp_qqq_eq else ([], [])
-_, comp_bt50_ann = compute_annual_returns(eq_dates, comp_bt50_eq) if comp_bt50_eq else ([], [])
+_, comp_bt50_ann   = compute_annual_returns(eq_dates, comp_bt50_eq) if comp_bt50_eq else ([], [])
+_, comp_t1_ann     = compute_annual_returns(eq_dates, comp_t1_eq) if comp_t1_eq else ([], [])
+_, comp_t1_25_ann  = compute_annual_returns(eq_dates, comp_t1_25_eq) if comp_t1_25_eq else ([], [])
+_, comp_t1_20_ann  = compute_annual_returns(eq_dates, comp_t1_20_eq) if comp_t1_20_eq else ([], [])
+_, comp_t1_rv60_ann = compute_annual_returns(eq_dates, comp_t1_rv60_eq) if comp_t1_rv60_eq else ([], [])
+_, comp_t2_ann     = compute_annual_returns(eq_dates, comp_t2_eq) if comp_t2_eq else ([], [])
 
 # Daily returns (deduplicated)
 _ret_seen = {}
@@ -681,6 +955,94 @@ def build_dist_table():
     return "\n".join(rows)
 
 # ---------------------------------------------------------------------------
+# Rebalance log HTML
+# ---------------------------------------------------------------------------
+def _fmt_weights(w: dict) -> str:
+    if not w:
+        return "-"
+    parts = []
+    for t in ["TQQQ", "QQQ", "BTAL", "GLD", "XLP", "CURE"]:
+        v = w.get(t, 0)
+        if v > 0.5:
+            parts.append(f"{t}:{v:.1f}%")
+    return " ".join(parts)
+
+def _build_log_html(label: str, log: list[dict], color: str) -> str:
+    if not log:
+        return ""
+    rows = []
+    for entry in log:
+        typ = entry.get("type", "")
+        action = entry.get("action", "rebalance")
+        rv20 = entry.get("rv20", 0)
+        before = _fmt_weights(entry.get("before", {}))
+        after = _fmt_weights(entry.get("after", {}))
+        badge_cls = "badge-green" if typ == "annual" else "badge-purple"
+        rows.append(
+            f'<tr><td>{entry["date"]}</td>'
+            f'<td><span class="badge {badge_cls}">{typ}</span></td>'
+            f'<td>{action}</td>'
+            f'<td class="val">{rv20:.1f}%</td>'
+            f'<td style="font-size:.7rem">{before}</td>'
+            f'<td style="font-size:.7rem">{after}</td></tr>'
+        )
+    return f"""
+    <div class="section-title" style="color:{color}">{label}</div>
+    <div class="tbl-wrap" style="max-height:400px">
+    <table class="tbl">
+    <thead><tr><th>Date</th><th>Type</th><th>Action</th><th class="val">RV20</th><th>Before</th><th>After</th></tr></thead>
+    <tbody>{"".join(rows)}</tbody>
+    </table></div>"""
+
+log_html  = _build_log_html("Timing1-RV20-22%", t1_log, "#d946ef")
+log_html += _build_log_html("Timing1-RV20-25%", t1_25_log, "#a855f7")
+log_html += _build_log_html("Timing1-RV20-20%", t1_20_log, "#ec4899")
+log_html += _build_log_html("Timing1-RV60-22%", t1_rv60_log, "#14b8a6")
+log_html += _build_log_html("Timing2 (75%QQQ+25%TQQQ)", t2_log, "#b45309")
+
+# ---------------------------------------------------------------------------
+# Portfolio registry for table/chart generation
+# ---------------------------------------------------------------------------
+_portfolios = [
+    {"name": "35tqqq+30btal+15gld+15xlp+5cure", "color": "#7c3aed", "stats": comp_strat_stats, "eq": comp_strat_eq, "dd": dd_strat, "ann": ann_strat, "dr": dr_strat, "bg": "#f5f3ff"},
+    {"name": "Timing1-RV20-22%", "color": "#d946ef", "stats": comp_t1_stats, "eq": comp_t1_eq, "dd": dd_t1, "ann": comp_t1_ann, "dr": 0, "bg": "#fdf4ff"},
+    {"name": "Timing1-RV20-25%", "color": "#a855f7", "stats": comp_t1_25_stats, "eq": comp_t1_25_eq, "dd": dd_t1_25, "ann": comp_t1_25_ann, "dr": 0, "bg": "#faf5ff"},
+    {"name": "Timing1-RV20-20%", "color": "#ec4899", "stats": comp_t1_20_stats, "eq": comp_t1_20_eq, "dd": dd_t1_20, "ann": comp_t1_20_ann, "dr": 0, "bg": "#fdf2f8"},
+    {"name": "Timing1-RV60-22%", "color": "#14b8a6", "stats": comp_t1_rv60_stats, "eq": comp_t1_rv60_eq, "dd": dd_t1_rv60, "ann": comp_t1_rv60_ann, "dr": 0, "bg": "#f0fdfa"},
+    {"name": "Timing2 (75Q+25T)", "color": "#b45309", "stats": comp_t2_stats, "eq": comp_t2_eq, "dd": dd_t2, "ann": comp_t2_ann, "dr": 0, "bg": "#fef3c7"},
+    {"name": "100% SPY", "color": "#f59e0b", "stats": comp_spy_stats, "eq": comp_spy_eq, "dd": dd_spy, "ann": comp_spy_ann, "dr": 1.0, "bg": ""},
+    {"name": "100% QQQ", "color": "#06b6d4", "stats": comp_qqq_stats, "eq": comp_qqq_eq, "dd": dd_qqq, "ann": comp_qqq_ann, "dr": 1.0, "bg": ""},
+    {"name": "50%BTAL+50%TQQQ", "color": "#22c55e", "stats": comp_bt50_stats, "eq": comp_bt50_eq, "dd": dd_bt50, "ann": comp_bt50_ann, "dr": dr_bt50, "bg": ""},
+]
+
+def _build_stats_table_rows():
+    rows = []
+    for p in _portfolios:
+        s = p["stats"]
+        bg = f' style="background:{p["bg"]}"' if p["bg"] else ""
+        dr_val = f'{p["dr"]:.2f}' if p["dr"] else "-"
+        rows.append(f'''<tr{bg}>
+  <td style="font-weight:600;color:{p["color"]}">{p["name"]}</td>
+  <td class="val">{fmt_dollar(s.get('end_val',0))}</td>
+  <td class="val">{s.get('cumul_ret',0):.2f}%</td>
+  <td class="val">{s.get('cagr',0):.2f}%</td>
+  <td class="val">-{s.get('max_dd',0):.2f}%</td>
+  <td class="val">-{s.get('avg_dd',0):.2f}%</td>
+  <td class="val">{s.get('longest_dd_yrs',0):.2f} yrs <span class="info-icon" title="{s.get('longest_dd_start','')} to {s.get('longest_dd_end','')}">&#9432;</span></td>
+  <td class="val">{s.get('volatility',0):.2f}%</td>
+  <td class="val">{s.get('sharpe',0):.2f}</td>
+  <td class="val">{s.get('sortino',0):.2f}</td>
+  <td class="val">{s.get('calmar',0):.2f}</td>
+  <td class="val">{s.get('ulcer',0):.2f}</td>
+  <td class="val">{s.get('upi',0):.2f}</td>
+  <td class="val">{dr_val}</td>
+  <td class="val">{s.get('beta',0):.2f}</td>
+</tr>''')
+    return "\n".join(rows)
+
+stats_table_rows = _build_stats_table_rows()
+
+# ---------------------------------------------------------------------------
 # Allocation traces for Plotly
 # ---------------------------------------------------------------------------
 margin_traces_js = ""
@@ -763,6 +1125,13 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
 
 /* ── Scrollable table wrapper ──────────────────────────── */
 .tbl-wrap{{max-height:600px;overflow-y:auto;overflow-x:auto;border:1px solid #e2e8f0;border-radius:8px}}
+
+/* ── Info icon tooltip ─────────────────────────────────── */
+.info-icon{{cursor:help;color:#94a3b8;font-size:.85em;position:relative;display:inline-block;margin-left:3px}}
+.info-icon:hover{{color:#6366f1}}
+.info-icon:hover::after{{content:attr(title);position:absolute;bottom:120%;left:50%;transform:translateX(-50%);
+  background:#1e293b;color:#f1f5f9;padding:4px 10px;border-radius:6px;font-size:.75rem;white-space:nowrap;
+  z-index:20;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,.15)}}
 </style>
 </head>
 <body>
@@ -801,74 +1170,8 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
   <th class="val">Beta</th>
 </tr></thead>
 <tbody>
-<tr style="background:#f5f3ff">
-  <td style="font-weight:600;color:#7c3aed">35tqqq+30btal+15gld+15xlp+5cure</td>
-  <td class="val">{fmt_dollar(comp_strat_stats.get('end_val',0))}</td>
-  <td class="val">{comp_strat_stats.get('cumul_ret',0):.2f}%</td>
-  <td class="val">{comp_strat_stats.get('cagr',0):.2f}%</td>
-  <td class="val">{comp_strat_stats.get('max_dd',0):.2f}%</td>
-  <td class="val">{comp_strat_stats.get('avg_dd',0):.2f}%</td>
-  <td class="val">{comp_strat_stats.get('longest_dd_yrs',0):.2f} yrs</td>
-  <td class="val">{comp_strat_stats.get('volatility',0):.2f}%</td>
-  <td class="val">{comp_strat_stats.get('sharpe',0):.2f}</td>
-  <td class="val">{comp_strat_stats.get('sortino',0):.2f}</td>
-  <td class="val">{comp_strat_stats.get('calmar',0):.2f}</td>
-  <td class="val">{comp_strat_stats.get('ulcer',0):.2f}</td>
-  <td class="val">{comp_strat_stats.get('upi',0):.2f}</td>
-  <td class="val">{dr_strat:.2f}</td>
-  <td class="val">{comp_strat_stats.get('beta',0):.2f}</td>
-</tr>
-<tr>
-  <td style="font-weight:600;color:#f59e0b">100% SPY</td>
-  <td class="val">{fmt_dollar(comp_spy_stats.get('end_val',0))}</td>
-  <td class="val">{comp_spy_stats.get('cumul_ret',0):.2f}%</td>
-  <td class="val">{comp_spy_stats.get('cagr',0):.2f}%</td>
-  <td class="val">{comp_spy_stats.get('max_dd',0):.2f}%</td>
-  <td class="val">{comp_spy_stats.get('avg_dd',0):.2f}%</td>
-  <td class="val">{comp_spy_stats.get('longest_dd_yrs',0):.2f} yrs</td>
-  <td class="val">{comp_spy_stats.get('volatility',0):.2f}%</td>
-  <td class="val">{comp_spy_stats.get('sharpe',0):.2f}</td>
-  <td class="val">{comp_spy_stats.get('sortino',0):.2f}</td>
-  <td class="val">{comp_spy_stats.get('calmar',0):.2f}</td>
-  <td class="val">{comp_spy_stats.get('ulcer',0):.2f}</td>
-  <td class="val">{comp_spy_stats.get('upi',0):.2f}</td>
-  <td class="val">1.00</td>
-  <td class="val">{comp_spy_stats.get('beta',0):.2f}</td>
-</tr>
-<tr>
-  <td style="font-weight:600;color:#06b6d4">100% QQQ</td>
-  <td class="val">{fmt_dollar(comp_qqq_stats.get('end_val',0))}</td>
-  <td class="val">{comp_qqq_stats.get('cumul_ret',0):.2f}%</td>
-  <td class="val">{comp_qqq_stats.get('cagr',0):.2f}%</td>
-  <td class="val">{comp_qqq_stats.get('max_dd',0):.2f}%</td>
-  <td class="val">{comp_qqq_stats.get('avg_dd',0):.2f}%</td>
-  <td class="val">{comp_qqq_stats.get('longest_dd_yrs',0):.2f} yrs</td>
-  <td class="val">{comp_qqq_stats.get('volatility',0):.2f}%</td>
-  <td class="val">{comp_qqq_stats.get('sharpe',0):.2f}</td>
-  <td class="val">{comp_qqq_stats.get('sortino',0):.2f}</td>
-  <td class="val">{comp_qqq_stats.get('calmar',0):.2f}</td>
-  <td class="val">{comp_qqq_stats.get('ulcer',0):.2f}</td>
-  <td class="val">{comp_qqq_stats.get('upi',0):.2f}</td>
-  <td class="val">1.00</td>
-  <td class="val">{comp_qqq_stats.get('beta',0):.2f}</td>
-</tr>
-<tr>
-  <td style="font-weight:600;color:#22c55e">50% BTAL + 50% TQQQ</td>
-  <td class="val">{fmt_dollar(comp_bt50_stats.get('end_val',0))}</td>
-  <td class="val">{comp_bt50_stats.get('cumul_ret',0):.2f}%</td>
-  <td class="val">{comp_bt50_stats.get('cagr',0):.2f}%</td>
-  <td class="val">{comp_bt50_stats.get('max_dd',0):.2f}%</td>
-  <td class="val">{comp_bt50_stats.get('avg_dd',0):.2f}%</td>
-  <td class="val">{comp_bt50_stats.get('longest_dd_yrs',0):.2f} yrs</td>
-  <td class="val">{comp_bt50_stats.get('volatility',0):.2f}%</td>
-  <td class="val">{comp_bt50_stats.get('sharpe',0):.2f}</td>
-  <td class="val">{comp_bt50_stats.get('sortino',0):.2f}</td>
-  <td class="val">{comp_bt50_stats.get('calmar',0):.2f}</td>
-  <td class="val">{comp_bt50_stats.get('ulcer',0):.2f}</td>
-  <td class="val">{comp_bt50_stats.get('upi',0):.2f}</td>
-  <td class="val">{dr_bt50:.2f}</td>
-  <td class="val">{comp_bt50_stats.get('beta',0):.2f}</td>
-</tr>
+{stats_table_rows}
+</tbody>
 </tbody>
 </table>
 </div>
@@ -881,6 +1184,7 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
   <div class="tab" onclick="showTab(2,this)">RETURNS</div>
   <div class="tab" onclick="showTab(3,this)">DRAWDOWN</div>
   <div class="tab" onclick="showTab(4,this)">ALLOCATION</div>
+  <div class="tab" onclick="showTab(5,this)">REBALANCE LOG</div>
 </div>
 
 <div class="content">
@@ -961,6 +1265,13 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
   <div class="card"><div id="ch-alloc" style="height:420px"></div></div>
 </div>
 
+<!-- ═══════════════════════════════════════════════════════
+     REBALANCE LOG
+     ═══════════════════════════════════════════════════════ -->
+<div class="panel" id="p5">
+  {log_html}
+</div>
+
 </div><!-- /content -->
 
 <!-- ═══════════════════════════════════════════════════════
@@ -989,6 +1300,8 @@ const DD_strat = {j(dd_strat)};
 const DD_spy   = {j(dd_spy)};
 const DD_qqq   = {j(dd_qqq)};
 const DD_bt50  = {j(dd_bt50)};
+const V_t1={j(comp_t1_eq)}, V_t1_25={j(comp_t1_25_eq)}, V_t1_20={j(comp_t1_20_eq)}, V_t1_rv60={j(comp_t1_rv60_eq)}, V_t2={j(comp_t2_eq)};
+const DD_t1={j(dd_t1)}, DD_t1_25={j(dd_t1_25)}, DD_t1_20={j(dd_t1_20)}, DD_t1_rv60={j(dd_t1_rv60)}, DD_t2={j(dd_t2)};
 
 /* ── DD annotation helpers ── */
 function computeDDSpans(dates, vals, i0, i1) {{
@@ -1061,6 +1374,11 @@ function renderChart(id) {{
       {{x:D,y:V_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1.5}}}},
       {{x:D,y:V_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1.5}}}},
       {{x:D,y:V_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1.5}}}},
+      {{x:D,y:V_t1,name:'T1-RV20-22%',type:'scatter',mode:'lines',line:{{color:'#d946ef',width:1.5,dash:'dash'}}}},
+      {{x:D,y:V_t1_25,name:'T1-RV20-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}}}},
+      {{x:D,y:V_t1_20,name:'T1-RV20-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}}}},
+      {{x:D,y:V_t1_rv60,name:'T1-RV60-22%',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1.5,dash:'dot'}}}},
+      {{x:D,y:V_t2,name:'T2 (75Q+25T)',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1.5,dash:'dashdot'}}}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Portfolio Value ($)',tickformat:'$,.0f'}}}},C);
     updateDDAnnotations(null,null);
     document.getElementById('ch-equity').on('plotly_relayout',function(ev){{
@@ -1077,6 +1395,11 @@ function renderChart(id) {{
       {{x:D,y:DD_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1}}}},
       {{x:D,y:DD_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1}}}},
       {{x:D,y:DD_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1}}}},
+      {{x:D,y:DD_t1,name:'T1-22%',type:'scatter',mode:'lines',line:{{color:'#d946ef',width:1,dash:'dash'}}}},
+      {{x:D,y:DD_t1_25,name:'T1-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}},visible:'legendonly'}},
+      {{x:D,y:DD_t1_20,name:'T1-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}},visible:'legendonly'}},
+      {{x:D,y:DD_t1_rv60,name:'T1-RV60',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1,dash:'dot'}},visible:'legendonly'}},
+      {{x:D,y:DD_t2,name:'T2',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1,dash:'dashdot'}}}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Drawdown',tickformat:'.1f',ticksuffix:'%',range:ddRange}},margin:{{t:10,r:20,b:40,l:90}}}},C);
   }}
   else if(id==='ch-ann-bar') {{
@@ -1085,6 +1408,8 @@ function renderChart(id) {{
       {{x:{j(ann_years)},y:{j(comp_spy_ann)},name:'100% SPY',type:'bar',marker:{{color:'#f59e0b'}},opacity:0.8}},
       {{x:{j(ann_years)},y:{j(comp_qqq_ann)},name:'100% QQQ',type:'bar',marker:{{color:'#06b6d4'}},opacity:0.7}},
       {{x:{j(ann_years)},y:{j(comp_bt50_ann)},name:'50%BTAL+50%TQQQ',type:'bar',marker:{{color:'#22c55e'}},opacity:0.7}},
+      {{x:{j(ann_years)},y:{j(comp_t1_ann)},name:'T1-22%',type:'bar',marker:{{color:'#d946ef'}},opacity:0.7}},
+      {{x:{j(ann_years)},y:{j(comp_t2_ann)},name:'T2',type:'bar',marker:{{color:'#b45309'}},opacity:0.7}},
     ],{{...L,barmode:'group',yaxis:{{...L.yaxis,title:'Return (%)',ticksuffix:'%'}},margin:{{t:30,r:20,b:50,l:90}}}},C);
   }}
   else if(id==='ch-hist') {{
@@ -1099,6 +1424,11 @@ function renderChart(id) {{
       {{x:D,y:DD_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1}}}},
       {{x:D,y:DD_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1}}}},
       {{x:D,y:DD_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1}}}},
+      {{x:D,y:DD_t1,name:'T1-22%',type:'scatter',mode:'lines',line:{{color:'#d946ef',width:1,dash:'dash'}}}},
+      {{x:D,y:DD_t1_25,name:'T1-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}},visible:'legendonly'}},
+      {{x:D,y:DD_t1_20,name:'T1-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}},visible:'legendonly'}},
+      {{x:D,y:DD_t1_rv60,name:'T1-RV60',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1,dash:'dot'}},visible:'legendonly'}},
+      {{x:D,y:DD_t2,name:'T2',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1,dash:'dashdot'}}}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Drawdown',tickformat:'.1f',ticksuffix:'%',range:ddRange}}}},C);
   }}
   else if(id==='ch-rolling') {{

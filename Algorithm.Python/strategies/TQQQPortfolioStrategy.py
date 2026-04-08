@@ -20,8 +20,8 @@ class TQQQPortfolioStrategy(QCAlgorithm):
     }
 
     def initialize(self):
-        self.set_start_date(2017, 1, 1)
-        self.set_end_date(2026, 3, 31)
+        self.set_start_date(2011, 9, 14)
+        self.set_end_date(2026, 4, 6)
         self.set_cash(100_000)
 
         # Add securities at daily resolution
