@@ -257,9 +257,9 @@ def simulate_timing2(
     all_prices: dict[str, dict[str, float]],
     dates: list[str],
     initial: float = 100_000,
+    rv_threshold: float = 22.0,
 ) -> tuple[list[float], list[dict]]:
-    """Timing2: RV20 > 22% → 75% of TQQQ position to QQQ, keep 25% TQQQ.
-    Else → all QQQ back to TQQQ.
+    """Timing2 (parameterized): RV20 > threshold → 75% QQQ + 25% TQQQ; else all TQQQ.
 
     Fixed legs untouched between annual rebalances.
     Returns (equity_curve, rebalance_log).
@@ -314,7 +314,7 @@ def simulate_timing2(
             qqq_val = shares.get("QQQ", 0) * pxs["QQQ"]
             attack_total = tqqq_val + qqq_val
 
-            if rv20 > 22:
+            if rv20 > rv_threshold:
                 # Target: 25% TQQQ + 75% QQQ of the attack leg
                 target_tqqq = attack_total * 0.25
                 target_qqq = attack_total * 0.75
@@ -679,7 +679,9 @@ comp_t1_eq, t1_log     = simulate_timing1(_comp_prices, eq_dates, _initial, rv_w
 comp_t1_25_eq, t1_25_log = simulate_timing1(_comp_prices, eq_dates, _initial, rv_window=20, rv_threshold=25, check_months=1)
 comp_t1_20_eq, t1_20_log = simulate_timing1(_comp_prices, eq_dates, _initial, rv_window=20, rv_threshold=20, check_months=1)
 comp_t1_rv60_eq, t1_rv60_log = simulate_timing1(_comp_prices, eq_dates, _initial, rv_window=60, rv_threshold=22, check_months=3)
-comp_t2_eq, t2_log     = simulate_timing2(_comp_prices, eq_dates, _initial)
+comp_t2_eq, t2_log       = simulate_timing2(_comp_prices, eq_dates, _initial, rv_threshold=22)
+comp_t2_25_eq, t2_25_log = simulate_timing2(_comp_prices, eq_dates, _initial, rv_threshold=25)
+comp_t2_20_eq, t2_20_log = simulate_timing2(_comp_prices, eq_dates, _initial, rv_threshold=20)
 
 # Simulate strategy from raw price data (same method as comparison portfolios)
 # to avoid Lean equity curve timing artifacts that break beta/vol calculations
@@ -696,6 +698,8 @@ comp_t1_25_stats  = compute_stats(comp_t1_25_eq, eq_dates)
 comp_t1_20_stats  = compute_stats(comp_t1_20_eq, eq_dates)
 comp_t1_rv60_stats = compute_stats(comp_t1_rv60_eq, eq_dates)
 comp_t2_stats     = compute_stats(comp_t2_eq, eq_dates)
+comp_t2_25_stats  = compute_stats(comp_t2_25_eq, eq_dates)
+comp_t2_20_stats  = compute_stats(comp_t2_20_eq, eq_dates)
 
 # Compute beta vs SPY for all portfolios
 comp_strat_stats["beta"]  = compute_beta(comp_strat_eq, comp_spy_eq)
@@ -707,6 +711,8 @@ comp_t1_25_stats["beta"]  = compute_beta(comp_t1_25_eq, comp_spy_eq)
 comp_t1_20_stats["beta"]  = compute_beta(comp_t1_20_eq, comp_spy_eq)
 comp_t1_rv60_stats["beta"] = compute_beta(comp_t1_rv60_eq, comp_spy_eq)
 comp_t2_stats["beta"]     = compute_beta(comp_t2_eq, comp_spy_eq)
+comp_t2_25_stats["beta"]  = compute_beta(comp_t2_25_eq, comp_spy_eq)
+comp_t2_20_stats["beta"]  = compute_beta(comp_t2_20_eq, comp_spy_eq)
 
 # Excess annualized return vs SPY
 _spy_cagr = comp_spy_stats.get("cagr", 0)
@@ -723,6 +729,8 @@ dd_t1_25   = comp_t1_25_stats.get("dd_series", [])
 dd_t1_20   = comp_t1_20_stats.get("dd_series", [])
 dd_t1_rv60 = comp_t1_rv60_stats.get("dd_series", [])
 dd_t2      = comp_t2_stats.get("dd_series", [])
+dd_t2_25   = comp_t2_25_stats.get("dd_series", [])
+dd_t2_20   = comp_t2_20_stats.get("dd_series", [])
 # Also replace equity values for charts with simulated (avoids Lean timing artifacts)
 eq_vals = comp_strat_eq
 dd_spy   = comp_spy_stats.get("dd_series", [])
@@ -740,6 +748,8 @@ _dd_min = min(
     min(dd_t1_20) if dd_t1_20 else 0,
     min(dd_t1_rv60) if dd_t1_rv60 else 0,
     min(dd_t2) if dd_t2 else 0,
+    min(dd_t2_25) if dd_t2_25 else 0,
+    min(dd_t2_20) if dd_t2_20 else 0,
 ) * 1.05
 _dd_range_json = j([round(_dd_min, 2), 2])
 
@@ -752,6 +762,8 @@ _, comp_t1_25_ann  = compute_annual_returns(eq_dates, comp_t1_25_eq) if comp_t1_
 _, comp_t1_20_ann  = compute_annual_returns(eq_dates, comp_t1_20_eq) if comp_t1_20_eq else ([], [])
 _, comp_t1_rv60_ann = compute_annual_returns(eq_dates, comp_t1_rv60_eq) if comp_t1_rv60_eq else ([], [])
 _, comp_t2_ann     = compute_annual_returns(eq_dates, comp_t2_eq) if comp_t2_eq else ([], [])
+_, comp_t2_25_ann  = compute_annual_returns(eq_dates, comp_t2_25_eq) if comp_t2_25_eq else ([], [])
+_, comp_t2_20_ann  = compute_annual_returns(eq_dates, comp_t2_20_eq) if comp_t2_20_eq else ([], [])
 
 # Daily returns (deduplicated)
 _ret_seen = {}
@@ -998,7 +1010,9 @@ log_html  = _build_log_html("Timing1-RV20-22%", t1_log, "#d946ef")
 log_html += _build_log_html("Timing1-RV20-25%", t1_25_log, "#a855f7")
 log_html += _build_log_html("Timing1-RV20-20%", t1_20_log, "#ec4899")
 log_html += _build_log_html("Timing1-RV60-22%", t1_rv60_log, "#14b8a6")
-log_html += _build_log_html("Timing2 (75%QQQ+25%TQQQ)", t2_log, "#b45309")
+log_html += _build_log_html("Timing2-RV20-22%", t2_log, "#b45309")
+log_html += _build_log_html("Timing2-RV20-25%", t2_25_log, "#92400e")
+log_html += _build_log_html("Timing2-RV20-20%", t2_20_log, "#78350f")
 
 # ---------------------------------------------------------------------------
 # Portfolio registry for table/chart generation
@@ -1009,7 +1023,9 @@ _portfolios = [
     {"name": "Timing1-RV20-25%", "color": "#a855f7", "stats": comp_t1_25_stats, "eq": comp_t1_25_eq, "dd": dd_t1_25, "ann": comp_t1_25_ann, "dr": 0, "bg": "#faf5ff"},
     {"name": "Timing1-RV20-20%", "color": "#ec4899", "stats": comp_t1_20_stats, "eq": comp_t1_20_eq, "dd": dd_t1_20, "ann": comp_t1_20_ann, "dr": 0, "bg": "#fdf2f8"},
     {"name": "Timing1-RV60-22%", "color": "#14b8a6", "stats": comp_t1_rv60_stats, "eq": comp_t1_rv60_eq, "dd": dd_t1_rv60, "ann": comp_t1_rv60_ann, "dr": 0, "bg": "#f0fdfa"},
-    {"name": "Timing2 (75Q+25T)", "color": "#b45309", "stats": comp_t2_stats, "eq": comp_t2_eq, "dd": dd_t2, "ann": comp_t2_ann, "dr": 0, "bg": "#fef3c7"},
+    {"name": "Timing2-RV20-22%", "color": "#b45309", "stats": comp_t2_stats, "eq": comp_t2_eq, "dd": dd_t2, "ann": comp_t2_ann, "dr": 0, "bg": "#fef3c7"},
+    {"name": "Timing2-RV20-25%", "color": "#92400e", "stats": comp_t2_25_stats, "eq": comp_t2_25_eq, "dd": dd_t2_25, "ann": comp_t2_25_ann, "dr": 0, "bg": "#fefce8"},
+    {"name": "Timing2-RV20-20%", "color": "#78350f", "stats": comp_t2_20_stats, "eq": comp_t2_20_eq, "dd": dd_t2_20, "ann": comp_t2_20_ann, "dr": 0, "bg": "#fffbeb"},
     {"name": "100% SPY", "color": "#f59e0b", "stats": comp_spy_stats, "eq": comp_spy_eq, "dd": dd_spy, "ann": comp_spy_ann, "dr": 1.0, "bg": ""},
     {"name": "100% QQQ", "color": "#06b6d4", "stats": comp_qqq_stats, "eq": comp_qqq_eq, "dd": dd_qqq, "ann": comp_qqq_ann, "dr": 1.0, "bg": ""},
     {"name": "50%BTAL+50%TQQQ", "color": "#22c55e", "stats": comp_bt50_stats, "eq": comp_bt50_eq, "dd": dd_bt50, "ann": comp_bt50_ann, "dr": dr_bt50, "bg": ""},
@@ -1138,7 +1154,27 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
 
 <!-- ═══ Header ═══ -->
 <div class="hdr">
-  <h1>Results <span>({years_span} years: {date_start} - {date_end})</span></h1>
+  <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+    <h1>Results <span id="hdr-span">({years_span} years: {date_start} - {date_end})</span></h1>
+    <div style="display:flex;align-items:center;gap:8px;margin-left:auto">
+      <select id="quickRange" onchange="applyQuickRange()" style="padding:4px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:.8rem;color:#334155">
+        <option value="">Quick Range</option>
+        <option value="1m">Last 1 Month</option>
+        <option value="3m">Last 3 Months</option>
+        <option value="6m">Last 6 Months</option>
+        <option value="ytd">Year to Date</option>
+        <option value="1y">Last 1 Year</option>
+        <option value="3y">Last 3 Years</option>
+        <option value="5y">Last 5 Years</option>
+        <option value="10y">Last 10 Years</option>
+        <option value="all" selected>All Time</option>
+      </select>
+      <input type="date" id="dateFrom" value="{date_start}" style="padding:4px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:.8rem">
+      <span style="color:#94a3b8">-</span>
+      <input type="date" id="dateTo" value="{date_end}" style="padding:4px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:.8rem">
+      <button onclick="applyDateRange()" style="padding:4px 12px;background:#7c3aed;color:#fff;border:none;border-radius:6px;font-size:.8rem;cursor:pointer">Apply</button>
+    </div>
+  </div>
   <div class="sub">
     <span class="badge badge-purple">35% TQQQ + 30% BTAL + 15% GLD + 15% XLP + 5% CURE</span>
     <span class="badge badge-green">Annual Rebalance</span>
@@ -1151,7 +1187,7 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
   <span style="font-size:.75rem;font-weight:400;color:#64748b;margin-left:12px">Initial Investment: {fmt_dollar(start_eq)}</span>
 </div>
 <div class="tbl-wrap" style="max-height:none">
-<table class="tbl">
+<table class="tbl" id="statsTable">
 <thead><tr>
   <th>Name</th>
   <th class="val">Ending Value</th>
@@ -1288,7 +1324,7 @@ const L = {{
   hovermode:'x unified',
   hoverlabel:{{bgcolor:'#fff',bordercolor:'#e2e8f0',font:{{color:'#1e293b'}}}},
 }};
-const C = {{responsive:true,displayModeBar:true,displaylogo:false,modeBarButtonsToRemove:['lasso2d','select2d']}};
+const C = {{responsive:true,displayModeBar:false}};
 
 /* ── Shared data arrays (defined once, referenced everywhere) ── */
 const D = {j(eq_dates)};
@@ -1300,8 +1336,10 @@ const DD_strat = {j(dd_strat)};
 const DD_spy   = {j(dd_spy)};
 const DD_qqq   = {j(dd_qqq)};
 const DD_bt50  = {j(dd_bt50)};
-const V_t1={j(comp_t1_eq)}, V_t1_25={j(comp_t1_25_eq)}, V_t1_20={j(comp_t1_20_eq)}, V_t1_rv60={j(comp_t1_rv60_eq)}, V_t2={j(comp_t2_eq)};
-const DD_t1={j(dd_t1)}, DD_t1_25={j(dd_t1_25)}, DD_t1_20={j(dd_t1_20)}, DD_t1_rv60={j(dd_t1_rv60)}, DD_t2={j(dd_t2)};
+const V_t1={j(comp_t1_eq)}, V_t1_25={j(comp_t1_25_eq)}, V_t1_20={j(comp_t1_20_eq)}, V_t1_rv60={j(comp_t1_rv60_eq)};
+const V_t2={j(comp_t2_eq)}, V_t2_25={j(comp_t2_25_eq)}, V_t2_20={j(comp_t2_20_eq)};
+const DD_t1={j(dd_t1)}, DD_t1_25={j(dd_t1_25)}, DD_t1_20={j(dd_t1_20)}, DD_t1_rv60={j(dd_t1_rv60)};
+const DD_t2={j(dd_t2)}, DD_t2_25={j(dd_t2_25)}, DD_t2_20={j(dd_t2_20)};
 
 /* ── DD annotation helpers ── */
 function computeDDSpans(dates, vals, i0, i1) {{
@@ -1328,13 +1366,15 @@ function computeDDSpans(dates, vals, i0, i1) {{
 }}
 
 let _ddUpdating=false;
-function updateDDAnnotations(startDate, endDate) {{
+function updateDDAnnotations() {{
   if(_ddUpdating) return;
   _ddUpdating=true;
-  let i0=0, i1=D.length-1;
-  if(startDate) for(let i=0;i<D.length;i++) if(D[i]>=startDate){{i0=i;break;}}
-  if(endDate) for(let i=D.length-1;i>=0;i--) if(D[i]<=endDate){{i1=i;break;}}
-  const s=computeDDSpans(D,V_strat,i0,i1);
+  // Use the CURRENT chart data (which may be rebased)
+  const eqDiv=document.getElementById('ch-equity');
+  if(!eqDiv||!eqDiv.data||!eqDiv.data[0]) {{ _ddUpdating=false; return; }}
+  const dates=eqDiv.data[0].x;
+  const vals=eqDiv.data[0].y;
+  const s=computeDDSpans(dates,vals,0,vals.length-1);
   Plotly.relayout('ch-equity',{{
     shapes:[
       {{type:'rect',xref:'x',yref:'paper',x0:s.maxPeakDate,x1:s.maxRecovDate,y0:0,y1:1,
@@ -1378,16 +1418,11 @@ function renderChart(id) {{
       {{x:D,y:V_t1_25,name:'T1-RV20-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}}}},
       {{x:D,y:V_t1_20,name:'T1-RV20-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}}}},
       {{x:D,y:V_t1_rv60,name:'T1-RV60-22%',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1.5,dash:'dot'}}}},
-      {{x:D,y:V_t2,name:'T2 (75Q+25T)',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1.5,dash:'dashdot'}}}},
+      {{x:D,y:V_t2,name:'T2-22%',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1.5,dash:'dashdot'}}}},
+      {{x:D,y:V_t2_25,name:'T2-25%',type:'scatter',mode:'lines',line:{{color:'#92400e',width:1,dash:'dashdot'}},visible:'legendonly'}},
+      {{x:D,y:V_t2_20,name:'T2-20%',type:'scatter',mode:'lines',line:{{color:'#78350f',width:1,dash:'dashdot'}},visible:'legendonly'}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Portfolio Value ($)',tickformat:'$,.0f'}}}},C);
-    updateDDAnnotations(null,null);
-    document.getElementById('ch-equity').on('plotly_relayout',function(ev){{
-      let x0=null,x1=null;
-      if(ev['xaxis.range[0]']) x0=ev['xaxis.range[0]'].substring(0,10);
-      if(ev['xaxis.range[1]']) x1=ev['xaxis.range[1]'].substring(0,10);
-      if(ev['xaxis.autorange']){{x0=null;x1=null;}}
-      updateDDAnnotations(x0,x1);
-    }});
+    updateDDAnnotations();
   }}
   else if(id==='ch-dd-summary') {{
     Plotly.newPlot('ch-dd-summary',[
@@ -1399,7 +1434,9 @@ function renderChart(id) {{
       {{x:D,y:DD_t1_25,name:'T1-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}},visible:'legendonly'}},
       {{x:D,y:DD_t1_20,name:'T1-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}},visible:'legendonly'}},
       {{x:D,y:DD_t1_rv60,name:'T1-RV60',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1,dash:'dot'}},visible:'legendonly'}},
-      {{x:D,y:DD_t2,name:'T2',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1,dash:'dashdot'}}}},
+      {{x:D,y:DD_t2,name:'T2-22%',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1,dash:'dashdot'}}}},
+      {{x:D,y:DD_t2_25,name:'T2-25%',type:'scatter',mode:'lines',line:{{color:'#92400e',width:1,dash:'dashdot'}},visible:'legendonly'}},
+      {{x:D,y:DD_t2_20,name:'T2-20%',type:'scatter',mode:'lines',line:{{color:'#78350f',width:1,dash:'dashdot'}},visible:'legendonly'}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Drawdown',tickformat:'.1f',ticksuffix:'%',range:ddRange}},margin:{{t:10,r:20,b:40,l:90}}}},C);
   }}
   else if(id==='ch-ann-bar') {{
@@ -1428,7 +1465,9 @@ function renderChart(id) {{
       {{x:D,y:DD_t1_25,name:'T1-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}},visible:'legendonly'}},
       {{x:D,y:DD_t1_20,name:'T1-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}},visible:'legendonly'}},
       {{x:D,y:DD_t1_rv60,name:'T1-RV60',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1,dash:'dot'}},visible:'legendonly'}},
-      {{x:D,y:DD_t2,name:'T2',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1,dash:'dashdot'}}}},
+      {{x:D,y:DD_t2,name:'T2-22%',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1,dash:'dashdot'}}}},
+      {{x:D,y:DD_t2_25,name:'T2-25%',type:'scatter',mode:'lines',line:{{color:'#92400e',width:1,dash:'dashdot'}},visible:'legendonly'}},
+      {{x:D,y:DD_t2_20,name:'T2-20%',type:'scatter',mode:'lines',line:{{color:'#78350f',width:1,dash:'dashdot'}},visible:'legendonly'}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Drawdown',tickformat:'.1f',ticksuffix:'%',range:ddRange}}}},C);
   }}
   else if(id==='ch-rolling') {{
@@ -1477,6 +1516,247 @@ function showTab(idx,el){{
 
 // Render initial tab (Summary) on load
 requestAnimationFrame(()=>{{ (tabCharts[0]||[]).forEach(renderChart); }});
+
+/* ═══════════════════════════════════════════════════════════════
+   TIME RANGE SELECTOR — client-side metric recalculation
+   ═══════════════════════════════════════════════════════════════ */
+
+const ALL_D = D;  // full date array reference
+const PORTFOLIOS = [
+  {{name:'35tqqq+30btal+15gld+15xlp+5cure',color:'#7c3aed',eq:V_strat,dd:DD_strat,bg:'#f5f3ff'}},
+  {{name:'Timing1-RV20-22%',color:'#d946ef',eq:V_t1,dd:DD_t1,bg:'#fdf4ff'}},
+  {{name:'Timing1-RV20-25%',color:'#a855f7',eq:V_t1_25,dd:DD_t1_25,bg:'#faf5ff'}},
+  {{name:'Timing1-RV20-20%',color:'#ec4899',eq:V_t1_20,dd:DD_t1_20,bg:'#fdf2f8'}},
+  {{name:'Timing1-RV60-22%',color:'#14b8a6',eq:V_t1_rv60,dd:DD_t1_rv60,bg:'#f0fdfa'}},
+  {{name:'Timing2-RV20-22%',color:'#b45309',eq:V_t2,dd:DD_t2,bg:'#fef3c7'}},
+  {{name:'Timing2-RV20-25%',color:'#92400e',eq:V_t2_25,dd:DD_t2_25,bg:'#fefce8'}},
+  {{name:'Timing2-RV20-20%',color:'#78350f',eq:V_t2_20,dd:DD_t2_20,bg:'#fffbeb'}},
+  {{name:'100% SPY',color:'#f59e0b',eq:V_spy,dd:DD_spy,bg:''}},
+  {{name:'100% QQQ',color:'#06b6d4',eq:V_qqq,dd:DD_qqq,bg:''}},
+  {{name:'50%BTAL+50%TQQQ',color:'#22c55e',eq:V_bt50,dd:DD_bt50,bg:''}},
+];
+const SPY_IDX = PORTFOLIOS.findIndex(p=>p.name==='100% SPY');
+
+function csRange(d0, d1) {{
+  // Find index range in ALL_D for [d0, d1]
+  let i0=0, i1=ALL_D.length-1;
+  if(d0) for(let i=0;i<ALL_D.length;i++) if(ALL_D[i]>=d0){{i0=i;break;}}
+  if(d1) for(let i=ALL_D.length-1;i>=0;i--) if(ALL_D[i]<=d1){{i1=i;break;}}
+  return [i0,i1];
+}}
+
+function csStats(eq, i0, i1) {{
+  const n=i1-i0;
+  if(n<2) return {{}};
+  const sv=eq[i0], ev=eq[i1];
+  const cumRet=(ev/sv-1)*100;
+  // Parse dates for years
+  const d0=new Date(ALL_D[i0]), d1=new Date(ALL_D[i1]);
+  const yrs=(d1-d0)/(365.25*86400000);
+  const cagr=yrs>0?((ev/sv)**(1/yrs)-1)*100:0;
+
+  // Daily returns (skip zero-return carry-forward days)
+  const rets=[];
+  for(let i=i0+1;i<=i1;i++){{
+    if(eq[i-1]>0){{
+      const r=eq[i]/eq[i-1]-1;
+      if(r===0&&eq[i]===eq[i-1]) continue;
+      rets.push(r);
+    }}
+  }}
+  const nr=rets.length||1;
+  const meanR=rets.reduce((a,b)=>a+b,0)/nr;
+  const stdR=Math.sqrt(rets.reduce((a,r)=>a+(r-meanR)**2,0)/nr);
+  const vol=stdR*Math.sqrt(252)*100;
+  const sharpe=stdR>0?(meanR/stdR)*Math.sqrt(252):0;
+  const dsSq=rets.reduce((a,r)=>a+Math.min(r,0)**2,0);
+  const dsDev=Math.sqrt(dsSq/nr);
+  const sortino=dsDev>0?(meanR/dsDev)*Math.sqrt(252):0;
+
+  // Drawdown
+  let peak=eq[i0], maxDD=0, ddDays=0, longestDD=0;
+  let ddSum=0, ddCount=0;
+  for(let i=i0;i<=i1;i++){{
+    if(eq[i]>=peak){{peak=eq[i];ddDays=0;}}
+    const dd=(eq[i]-peak)/peak*100;
+    if(dd<0){{ddDays++;ddSum+=Math.abs(dd);ddCount++;longestDD=Math.max(longestDD,ddDays);}}
+    maxDD=Math.max(maxDD,Math.abs(dd));
+  }}
+  const avgDD=ddCount>0?ddSum/ddCount:0;
+  const longestYrs=(longestDD/252);
+  const calmar=maxDD>0?Math.abs(cagr)/maxDD:0;
+
+  // Ulcer
+  let ddSqAll=0;
+  peak=eq[i0];
+  for(let i=i0;i<=i1;i++){{
+    if(eq[i]>=peak)peak=eq[i];
+    const dd=(eq[i]-peak)/peak*100;
+    ddSqAll+=dd*dd;
+  }}
+  const ulcer=Math.sqrt(ddSqAll/(i1-i0+1));
+  const upi=ulcer>0?cagr/ulcer:0;
+
+  return {{endVal:ev,cumRet,cagr,maxDD,avgDD,longestYrs,vol,sharpe,sortino,calmar,ulcer,upi}};
+}}
+
+function csBeta(eq, bench, i0, i1) {{
+  const ra=[], rb=[];
+  for(let i=i0+1;i<=i1;i++){{
+    if(eq[i-1]>0&&bench[i-1]>0){{
+      const a=eq[i]/eq[i-1]-1, b=bench[i]/bench[i-1]-1;
+      if(a===0&&b===0) continue;
+      ra.push(a); rb.push(b);
+    }}
+  }}
+  if(rb.length<2) return 0;
+  const n=rb.length;
+  const mb=rb.reduce((a,b)=>a+b,0)/n;
+  const ma=ra.reduce((a,b)=>a+b,0)/n;
+  const cov=ra.reduce((s,a,i)=>s+(a-ma)*(rb[i]-mb),0)/n;
+  const varB=rb.reduce((s,b)=>s+(b-mb)**2,0)/n;
+  return varB>0?cov/varB:0;
+}}
+
+function fmtD(v){{return '$'+v.toLocaleString('en-US',{{maximumFractionDigits:0}})}}
+function fmtP(v,d=2){{return v.toFixed(d)+'%'}}
+
+function rebaseEquity(eq, i0, i1, initial) {{
+  // Rebase equity curve so eq[i0] = initial, preserving daily returns
+  const scale = initial / (eq[i0] || 1);
+  const out = [];
+  for (let i = i0; i <= i1; i++) out.push(eq[i] * scale);
+  return out;
+}}
+
+function rebaseDD(eq, i0, i1) {{
+  // Compute drawdown series (%) from equity slice, 0% at top
+  let peak = eq[i0];
+  const out = [];
+  for (let i = i0; i <= i1; i++) {{
+    if (eq[i] >= peak) peak = eq[i];
+    out.push(peak > 0 ? (eq[i] - peak) / peak * 100 : 0);
+  }}
+  return out;
+}}
+
+function recalcAll(d0, d1) {{
+  const [i0, i1] = csRange(d0, d1);
+  const dates = ALL_D.slice(i0, i1 + 1);
+  const spyEq = PORTFOLIOS[SPY_IDX].eq;
+  const initial = 100000;
+
+  // Update header span
+  const yrs = (new Date(ALL_D[i1]) - new Date(ALL_D[i0])) / (365.25 * 86400000);
+  document.getElementById('hdr-span').textContent =
+    '(' + yrs.toFixed(2) + ' years: ' + ALL_D[i0] + ' - ' + ALL_D[i1] + ')';
+
+  // ── Rebase all equity curves to $100K at new start ──
+  const rebased = PORTFOLIOS.map(p => rebaseEquity(p.eq, i0, i1, initial));
+  const rebasedDD = PORTFOLIOS.map(p => rebaseDD(p.eq, i0, i1));
+
+  // ── Update stats table (use REBASED equity for endVal display) ──
+  const tbody = document.querySelector('#statsTable tbody');
+  if (!tbody) return;
+
+  let html = '';
+  PORTFOLIOS.forEach((p, idx) => {{
+    const s = csStats(p.eq, i0, i1);
+    // Override endVal with rebased final value
+    s.endVal = rebased[idx][rebased[idx].length - 1];
+    const beta = idx === SPY_IDX ? 1 : csBeta(p.eq, spyEq, i0, i1);
+    const bg = p.bg ? `style="background:${{p.bg}}"` : '';
+    html += `<tr ${{bg}}>
+      <td style="font-weight:600;color:${{p.color}}">${{p.name}}</td>
+      <td class="val">${{fmtD(s.endVal || 0)}}</td>
+      <td class="val">${{fmtP(s.cumRet || 0)}}</td>
+      <td class="val">${{fmtP(s.cagr || 0)}}</td>
+      <td class="val">-${{fmtP(s.maxDD || 0)}}</td>
+      <td class="val">-${{fmtP(s.avgDD || 0)}}</td>
+      <td class="val">${{(s.longestYrs || 0).toFixed(2)}} yrs</td>
+      <td class="val">${{fmtP(s.vol || 0)}}</td>
+      <td class="val">${{(s.sharpe || 0).toFixed(2)}}</td>
+      <td class="val">${{(s.sortino || 0).toFixed(2)}}</td>
+      <td class="val">${{(s.calmar || 0).toFixed(2)}}</td>
+      <td class="val">${{(s.ulcer || 0).toFixed(2)}}</td>
+      <td class="val">${{(s.upi || 0).toFixed(2)}}</td>
+      <td class="val">-</td>
+      <td class="val">${{beta.toFixed(2)}}</td>
+    </tr>`;
+  }});
+  tbody.innerHTML = html;
+
+  // ── Rebuild Performance chart with rebased data ──
+  if (rendered.has('ch-equity')) {{
+    const eqDiv = document.getElementById('ch-equity');
+    const traces = eqDiv.data;
+    for (let t = 0; t < Math.min(traces.length, PORTFOLIOS.length); t++) {{
+      traces[t].x = dates;
+      traces[t].y = rebased[t];
+    }}
+    const isLog = document.getElementById('logToggle').checked;
+    const nl = JSON.parse(JSON.stringify(eqDiv.layout));
+    nl.yaxis.autorange = true;
+    nl.yaxis.type = isLog ? 'log' : 'linear';
+    nl.xaxis.autorange = true;
+    delete nl.shapes; delete nl.annotations;
+    Plotly.react('ch-equity', traces, nl);
+    _ddUpdating = false;
+    updateDDAnnotations();
+  }}
+
+  // ── Rebuild Drawdown charts with rebased DD ──
+  function updateDDChart(chartId) {{
+    if (!rendered.has(chartId)) return;
+    const div = document.getElementById(chartId);
+    const traces = div.data;
+    for (let t = 0; t < Math.min(traces.length, PORTFOLIOS.length); t++) {{
+      traces[t].x = dates;
+      traces[t].y = rebasedDD[t];
+    }}
+    let minDD = 0;
+    rebasedDD.forEach(dd => {{ for(let i=0;i<dd.length;i++) if(dd[i]<minDD) minDD=dd[i]; }});
+    const nl = JSON.parse(JSON.stringify(div.layout));
+    nl.yaxis.range = [minDD * 1.05, 2];
+    nl.xaxis.autorange = true;
+    Plotly.react(chartId, traces, nl);
+  }}
+  updateDDChart('ch-dd-summary');
+  updateDDChart('ch-dd-full');
+}}
+
+function applyDateRange() {{
+  const d0=document.getElementById('dateFrom').value;
+  const d1=document.getElementById('dateTo').value;
+  document.getElementById('quickRange').value='';
+  recalcAll(d0,d1);
+}}
+
+function applyQuickRange() {{
+  const v=document.getElementById('quickRange').value;
+  if(!v) return;
+  const endDate=ALL_D[ALL_D.length-1];
+  const end=new Date(endDate);
+  let start;
+  if(v==='all'){{
+    document.getElementById('dateFrom').value=ALL_D[0];
+    document.getElementById('dateTo').value=endDate;
+    recalcAll(null,null);
+    return;
+  }}
+  else if(v==='ytd') start=new Date(end.getFullYear(),0,1);
+  else if(v==='1m'){{start=new Date(end);start.setMonth(start.getMonth()-1);}}
+  else if(v==='3m'){{start=new Date(end);start.setMonth(start.getMonth()-3);}}
+  else if(v==='6m'){{start=new Date(end);start.setMonth(start.getMonth()-6);}}
+  else if(v==='1y'){{start=new Date(end);start.setFullYear(start.getFullYear()-1);}}
+  else if(v==='3y'){{start=new Date(end);start.setFullYear(start.getFullYear()-3);}}
+  else if(v==='5y'){{start=new Date(end);start.setFullYear(start.getFullYear()-5);}}
+  else if(v==='10y'){{start=new Date(end);start.setFullYear(start.getFullYear()-10);}}
+  const d0=start.toISOString().slice(0,10);
+  document.getElementById('dateFrom').value=d0;
+  document.getElementById('dateTo').value=endDate;
+  recalcAll(d0,endDate);
+}}
 </script>
 </body>
 </html>
