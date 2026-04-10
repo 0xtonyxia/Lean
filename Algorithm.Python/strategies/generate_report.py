@@ -482,6 +482,8 @@ def compute_stats(equity: list[float], dates: list[str]) -> dict:
         "longest_dd_end_idx": longest_dd_end_idx,
         "longest_dd_start": dates[longest_dd_start_idx] if longest_dd_start_idx < len(dates) else "",
         "longest_dd_end": dates[longest_dd_end_idx] if longest_dd_end_idx < len(dates) else "",
+        "max_dd_start": dates[max_dd_peak_idx] if max_dd_peak_idx < len(dates) else "",
+        "max_dd_end": dates[max_dd_trough_idx] if max_dd_trough_idx < len(dates) else "",
     }
 
 
@@ -1036,22 +1038,20 @@ def _build_stats_table_rows():
     for p in _portfolios:
         s = p["stats"]
         bg = f' style="background:{p["bg"]}"' if p["bg"] else ""
-        dr_val = f'{p["dr"]:.2f}' if p["dr"] else "-"
         rows.append(f'''<tr{bg}>
   <td style="font-weight:600;color:{p["color"]}">{p["name"]}</td>
   <td class="val">{fmt_dollar(s.get('end_val',0))}</td>
   <td class="val">{s.get('cumul_ret',0):.2f}%</td>
   <td class="val">{s.get('cagr',0):.2f}%</td>
-  <td class="val">-{s.get('max_dd',0):.2f}%</td>
+  <td class="val" title="{s.get('max_dd_start','')} to {s.get('max_dd_end','')}" style="cursor:help">-{s.get('max_dd',0):.2f}%</td>
   <td class="val">-{s.get('avg_dd',0):.2f}%</td>
-  <td class="val">{s.get('longest_dd_yrs',0):.2f} yrs <span class="info-icon" title="{s.get('longest_dd_start','')} to {s.get('longest_dd_end','')}">&#9432;</span></td>
+  <td class="val" title="{s.get('longest_dd_start','')} to {s.get('longest_dd_end','')}" style="cursor:help">{s.get('longest_dd_yrs',0):.2f} yrs</td>
   <td class="val">{s.get('volatility',0):.2f}%</td>
   <td class="val">{s.get('sharpe',0):.2f}</td>
   <td class="val">{s.get('sortino',0):.2f}</td>
   <td class="val">{s.get('calmar',0):.2f}</td>
   <td class="val">{s.get('ulcer',0):.2f}</td>
   <td class="val">{s.get('upi',0):.2f}</td>
-  <td class="val">{dr_val}</td>
   <td class="val">{s.get('beta',0):.2f}</td>
 </tr>''')
     return "\n".join(rows)
@@ -1142,6 +1142,11 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
 /* ── Scrollable table wrapper ──────────────────────────── */
 .tbl-wrap{{max-height:600px;overflow-y:auto;overflow-x:auto;border:1px solid #e2e8f0;border-radius:8px}}
 
+/* ── Sorted hover tooltip ──────────────────────────────── */
+.sorted-hover{{position:absolute;pointer-events:none;display:none;background:rgba(255,255,255,0.97);
+  border:1px solid #e2e8f0;padding:8px 12px;font-size:.75rem;border-radius:6px;
+  box-shadow:0 2px 8px rgba(0,0,0,.12);z-index:50;min-width:200px;max-width:320px}}
+
 /* ── Info icon tooltip ─────────────────────────────────── */
 .info-icon{{cursor:help;color:#94a3b8;font-size:.85em;position:relative;display:inline-block;margin-left:3px}}
 .info-icon:hover{{color:#6366f1}}
@@ -1202,7 +1207,6 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
   <th class="val">Calmar</th>
   <th class="val">Ulcer Idx</th>
   <th class="val">UPI</th>
-  <th class="val">Div. Ratio</th>
   <th class="val">Beta</th>
 </tr></thead>
 <tbody>
@@ -1317,14 +1321,61 @@ body{{font-family:'Inter',system-ui,-apple-system,sans-serif;background:#f8fafc;
 const L = {{
   paper_bgcolor:'transparent', plot_bgcolor:'#fff',
   font:{{family:'Inter,system-ui,sans-serif',color:'#475569',size:12}},
-  xaxis:{{gridcolor:'#f1f5f9',zeroline:false,linecolor:'#e2e8f0'}},
+  xaxis:{{gridcolor:'#f1f5f9',zeroline:false,linecolor:'#e2e8f0',showspikes:true,spikemode:'across',spikethickness:1,spikecolor:'#cbd5e1'}},
   yaxis:{{gridcolor:'#f1f5f9',zeroline:false,linecolor:'#e2e8f0',title:{{standoff:20}}}},
-  legend:{{bgcolor:'transparent',bordercolor:'transparent',orientation:'h',y:1.08,x:0.5,xanchor:'center'}},
-  margin:{{t:30,r:20,b:50,l:90}},
-  hovermode:'x unified',
-  hoverlabel:{{bgcolor:'#fff',bordercolor:'#e2e8f0',font:{{color:'#1e293b'}}}},
+  legend:{{bgcolor:'transparent',bordercolor:'transparent',orientation:'h',y:1.14,x:0.5,xanchor:'center'}},
+  margin:{{t:50,r:20,b:50,l:90}},
+  hovermode:'closest',
 }};
+// Layout for charts with custom sorted hover (no native tooltips)
+const L_custom = {{...L, hovermode:'x', spikedistance:-1}};
+// Layout for charts with native hover (bar charts etc.)
+const L_native = {{...L, hovermode:'x unified', hoverlabel:{{bgcolor:'#fff',bordercolor:'#e2e8f0',font:{{color:'#1e293b'}}}}}};
 const C = {{responsive:true,displayModeBar:false}};
+
+/* ── Custom sorted hover tooltip ── */
+function setupSortedHover(chartId) {{
+  const chartDiv = document.getElementById(chartId);
+  if (!chartDiv) return;
+  let hoverDiv = chartDiv.parentElement.querySelector('.sorted-hover');
+  if (!hoverDiv) {{
+    hoverDiv = document.createElement('div');
+    hoverDiv.className = 'sorted-hover';
+    chartDiv.parentElement.style.position = 'relative';
+    chartDiv.parentElement.appendChild(hoverDiv);
+  }}
+  chartDiv.on('plotly_hover', (ev) => {{
+    const pts = ev.points;
+    if (!pts || !pts.length) return;
+    const sorted = [...pts].filter(p => p.y != null && p.data.visible !== 'legendonly')
+      .sort((a, b) => {{
+        // For drawdown charts (negative values), sort by value ascending (least negative first)
+        // For equity charts (positive values), sort descending
+        if (a.y < 0 && b.y < 0) return a.y - b.y;  // -5% before -20%
+        return b.y - a.y;
+      }});
+    const isDD = sorted.length > 0 && sorted[0].y <= 0;
+    let html = `<div style="font-weight:600;margin-bottom:4px">${{pts[0].x}}</div>`;
+    for (const p of sorted) {{
+      const c = p.fullData.line?.color || p.fullData.marker?.color || '#888';
+      const val = isDD ? p.y.toFixed(2) + '%' : '$' + Math.round(p.y).toLocaleString();
+      html += `<div style="display:flex;gap:6px;align-items:center">`
+        + `<span style="color:${{c}};font-size:10px">&#9632;</span>`
+        + `<span style="flex:1;color:#475569">${{p.data.name}}</span>`
+        + `<span style="font-weight:600;font-variant-numeric:tabular-nums">${{val}}</span></div>`;
+    }}
+    hoverDiv.innerHTML = html;
+    hoverDiv.style.display = 'block';
+    const rect = chartDiv.getBoundingClientRect();
+    const ex = ev.event?.clientX ?? 0;
+    const ey = ev.event?.clientY ?? 0;
+    let left = ex - rect.left + 15;
+    if (left + 260 > rect.width) left = ex - rect.left - 270;
+    hoverDiv.style.left = left + 'px';
+    hoverDiv.style.top = Math.max(0, ey - rect.top - 20) + 'px';
+  }});
+  chartDiv.on('plotly_unhover', () => {{ hoverDiv.style.display = 'none'; }});
+}}
 
 /* ── Shared data arrays (defined once, referenced everywhere) ── */
 const D = {j(eq_dates)};
@@ -1382,7 +1433,7 @@ function updateDDAnnotations() {{
       {{type:'rect',xref:'x',yref:'paper',x0:s.longestStartDate,x1:s.longestEndDate,y0:0,y1:1,
         fillcolor:'rgba(59,130,246,0.06)',line:{{width:0}},layer:'below'}},
       {{type:'line',xref:'x',yref:'y',x0:s.maxPeakDate,y0:s.maxPeakVal,x1:s.maxTroughDate,y1:s.maxTroughVal,
-        line:{{color:'#ef4444',width:2,dash:'dot'}}}},
+        line:{{color:'#ef4444',width:2}}}},
     ],
     annotations:[
       {{x:s.maxTroughDate,y:s.maxTroughVal,xref:'x',yref:'y',
@@ -1410,44 +1461,51 @@ function renderChart(id) {{
 
   if(id==='ch-equity') {{
     Plotly.newPlot('ch-equity',[
-      {{x:D,y:V_strat,name:'Strategy',type:'scatter',mode:'lines',line:{{color:'#7c3aed',width:2.5}}}},
-      {{x:D,y:V_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1.5}}}},
-      {{x:D,y:V_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1.5}}}},
-      {{x:D,y:V_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1.5}}}},
-      {{x:D,y:V_t1,name:'T1-RV20-22%',type:'scatter',mode:'lines',line:{{color:'#d946ef',width:1.5,dash:'dash'}}}},
-      {{x:D,y:V_t1_25,name:'T1-RV20-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}}}},
-      {{x:D,y:V_t1_20,name:'T1-RV20-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}}}},
-      {{x:D,y:V_t1_rv60,name:'T1-RV60-22%',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1.5,dash:'dot'}}}},
-      {{x:D,y:V_t2,name:'T2-22%',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1.5,dash:'dashdot'}}}},
-      {{x:D,y:V_t2_25,name:'T2-25%',type:'scatter',mode:'lines',line:{{color:'#92400e',width:1,dash:'dashdot'}},visible:'legendonly'}},
-      {{x:D,y:V_t2_20,name:'T2-20%',type:'scatter',mode:'lines',line:{{color:'#78350f',width:1,dash:'dashdot'}},visible:'legendonly'}},
+      {{x:D,y:V_strat,name:'Strategy',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#7c3aed',width:2.5}}}},
+      {{x:D,y:V_spy,name:'100% SPY',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#f59e0b',width:1.5}}}},
+      {{x:D,y:V_qqq,name:'100% QQQ',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#06b6d4',width:1.5}}}},
+      {{x:D,y:V_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#22c55e',width:1.5}}}},
+      {{x:D,y:V_t1,name:'T1-RV20-22%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#d946ef',width:1.5}}}},
+      {{x:D,y:V_t1_25,name:'T1-RV20-25%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#a855f7',width:1}}}},
+      {{x:D,y:V_t1_20,name:'T1-RV20-20%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#ec4899',width:1}}}},
+      {{x:D,y:V_t1_rv60,name:'T1-RV60-22%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#14b8a6',width:1.5}}}},
+      {{x:D,y:V_t2,name:'T2-22%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#b45309',width:1.5}}}},
+      {{x:D,y:V_t2_25,name:'T2-25%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#92400e',width:1}}}},
+      {{x:D,y:V_t2_20,name:'T2-20%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#78350f',width:1}}}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Portfolio Value ($)',tickformat:'$,.0f'}}}},C);
+    setupSortedHover('ch-equity');
     updateDDAnnotations();
   }}
   else if(id==='ch-dd-summary') {{
     Plotly.newPlot('ch-dd-summary',[
-      {{x:D,y:DD_strat,name:'Strategy',type:'scatter',mode:'lines',line:{{color:'#7c3aed',width:1.5}},fill:'tozeroy',fillcolor:'rgba(124,58,237,0.08)'}},
-      {{x:D,y:DD_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1}}}},
-      {{x:D,y:DD_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1}}}},
-      {{x:D,y:DD_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1}}}},
-      {{x:D,y:DD_t1,name:'T1-22%',type:'scatter',mode:'lines',line:{{color:'#d946ef',width:1,dash:'dash'}}}},
-      {{x:D,y:DD_t1_25,name:'T1-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}},visible:'legendonly'}},
-      {{x:D,y:DD_t1_20,name:'T1-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}},visible:'legendonly'}},
-      {{x:D,y:DD_t1_rv60,name:'T1-RV60',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1,dash:'dot'}},visible:'legendonly'}},
-      {{x:D,y:DD_t2,name:'T2-22%',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1,dash:'dashdot'}}}},
-      {{x:D,y:DD_t2_25,name:'T2-25%',type:'scatter',mode:'lines',line:{{color:'#92400e',width:1,dash:'dashdot'}},visible:'legendonly'}},
-      {{x:D,y:DD_t2_20,name:'T2-20%',type:'scatter',mode:'lines',line:{{color:'#78350f',width:1,dash:'dashdot'}},visible:'legendonly'}},
+      {{x:D,y:DD_strat,name:'Strategy',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#7c3aed',width:1.5}},fill:'tozeroy',fillcolor:'rgba(124,58,237,0.08)'}},
+      {{x:D,y:DD_spy,name:'100% SPY',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#f59e0b',width:1}}}},
+      {{x:D,y:DD_qqq,name:'100% QQQ',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#06b6d4',width:1}}}},
+      {{x:D,y:DD_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#22c55e',width:1}}}},
+      {{x:D,y:DD_t1,name:'T1-22%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#d946ef',width:1}}}},
+      {{x:D,y:DD_t1_25,name:'T1-25%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#a855f7',width:1}}}},
+      {{x:D,y:DD_t1_20,name:'T1-20%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#ec4899',width:1}}}},
+      {{x:D,y:DD_t1_rv60,name:'T1-RV60',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#14b8a6',width:1}}}},
+      {{x:D,y:DD_t2,name:'T2-22%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#b45309',width:1}}}},
+      {{x:D,y:DD_t2_25,name:'T2-25%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#92400e',width:1}}}},
+      {{x:D,y:DD_t2_20,name:'T2-20%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#78350f',width:1}}}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Drawdown',tickformat:'.1f',ticksuffix:'%',range:ddRange}},margin:{{t:10,r:20,b:40,l:90}}}},C);
+    setupSortedHover('ch-dd-summary');
   }}
   else if(id==='ch-ann-bar') {{
     Plotly.newPlot('ch-ann-bar',[
-      {{x:{j(ann_years)},y:{j(ann_strat)},name:'Strategy',type:'bar',marker:{{color:'#7c3aed'}},opacity:0.9}},
-      {{x:{j(ann_years)},y:{j(comp_spy_ann)},name:'100% SPY',type:'bar',marker:{{color:'#f59e0b'}},opacity:0.8}},
-      {{x:{j(ann_years)},y:{j(comp_qqq_ann)},name:'100% QQQ',type:'bar',marker:{{color:'#06b6d4'}},opacity:0.7}},
-      {{x:{j(ann_years)},y:{j(comp_bt50_ann)},name:'50%BTAL+50%TQQQ',type:'bar',marker:{{color:'#22c55e'}},opacity:0.7}},
-      {{x:{j(ann_years)},y:{j(comp_t1_ann)},name:'T1-22%',type:'bar',marker:{{color:'#d946ef'}},opacity:0.7}},
-      {{x:{j(ann_years)},y:{j(comp_t2_ann)},name:'T2',type:'bar',marker:{{color:'#b45309'}},opacity:0.7}},
-    ],{{...L,barmode:'group',yaxis:{{...L.yaxis,title:'Return (%)',ticksuffix:'%'}},margin:{{t:30,r:20,b:50,l:90}}}},C);
+      {{x:{j(ann_years)},y:{j(comp_spy_ann)},name:'100% SPY',type:'bar',marker:{{color:'#f59e0b'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>'}},
+      {{x:{j(ann_years)},y:{j(comp_qqq_ann)},name:'100% QQQ',type:'bar',marker:{{color:'#06b6d4'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>'}},
+      {{x:{j(ann_years)},y:{j(ann_strat)},name:'Strategy',type:'bar',marker:{{color:'#7c3aed'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>'}},
+      {{x:{j(ann_years)},y:{j(comp_t1_25_ann)},name:'T1-RV20-25%',type:'bar',marker:{{color:'#a855f7'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>'}},
+      {{x:{j(ann_years)},y:{j(comp_t2_25_ann)},name:'T2-RV20-25%',type:'bar',marker:{{color:'#92400e'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>'}},
+      {{x:{j(ann_years)},y:{j(comp_t1_ann)},name:'T1-RV20-22%',type:'bar',marker:{{color:'#d946ef'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>',visible:'legendonly'}},
+      {{x:{j(ann_years)},y:{j(comp_t1_20_ann)},name:'T1-RV20-20%',type:'bar',marker:{{color:'#ec4899'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>',visible:'legendonly'}},
+      {{x:{j(ann_years)},y:{j(comp_t1_rv60_ann)},name:'T1-RV60-22%',type:'bar',marker:{{color:'#14b8a6'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>',visible:'legendonly'}},
+      {{x:{j(ann_years)},y:{j(comp_t2_ann)},name:'T2-RV20-22%',type:'bar',marker:{{color:'#b45309'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>',visible:'legendonly'}},
+      {{x:{j(ann_years)},y:{j(comp_t2_20_ann)},name:'T2-RV20-20%',type:'bar',marker:{{color:'#78350f'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>',visible:'legendonly'}},
+      {{x:{j(ann_years)},y:{j(comp_bt50_ann)},name:'50%BTAL+50%TQQQ',type:'bar',marker:{{color:'#22c55e'}},hovertemplate:'%{{y:.1f}}%<extra>%{{fullData.name}}</extra>',visible:'legendonly'}},
+    ],{{...L,barmode:'group',yaxis:{{...L.yaxis,title:'Return (%)',ticksuffix:'%'}},margin:{{t:50,r:20,b:50,l:90}}}},C);
   }}
   else if(id==='ch-hist') {{
     Plotly.newPlot('ch-hist',[
@@ -1457,18 +1515,19 @@ function renderChart(id) {{
   }}
   else if(id==='ch-dd-full') {{
     Plotly.newPlot('ch-dd-full',[
-      {{x:D,y:DD_strat,name:'Strategy',type:'scatter',mode:'lines',line:{{color:'#7c3aed',width:1.5}},fill:'tozeroy',fillcolor:'rgba(124,58,237,0.08)'}},
-      {{x:D,y:DD_spy,name:'100% SPY',type:'scatter',mode:'lines',line:{{color:'#f59e0b',width:1}}}},
-      {{x:D,y:DD_qqq,name:'100% QQQ',type:'scatter',mode:'lines',line:{{color:'#06b6d4',width:1}}}},
-      {{x:D,y:DD_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',line:{{color:'#22c55e',width:1}}}},
-      {{x:D,y:DD_t1,name:'T1-22%',type:'scatter',mode:'lines',line:{{color:'#d946ef',width:1,dash:'dash'}}}},
-      {{x:D,y:DD_t1_25,name:'T1-25%',type:'scatter',mode:'lines',line:{{color:'#a855f7',width:1,dash:'dash'}},visible:'legendonly'}},
-      {{x:D,y:DD_t1_20,name:'T1-20%',type:'scatter',mode:'lines',line:{{color:'#ec4899',width:1,dash:'dash'}},visible:'legendonly'}},
-      {{x:D,y:DD_t1_rv60,name:'T1-RV60',type:'scatter',mode:'lines',line:{{color:'#14b8a6',width:1,dash:'dot'}},visible:'legendonly'}},
-      {{x:D,y:DD_t2,name:'T2-22%',type:'scatter',mode:'lines',line:{{color:'#b45309',width:1,dash:'dashdot'}}}},
-      {{x:D,y:DD_t2_25,name:'T2-25%',type:'scatter',mode:'lines',line:{{color:'#92400e',width:1,dash:'dashdot'}},visible:'legendonly'}},
-      {{x:D,y:DD_t2_20,name:'T2-20%',type:'scatter',mode:'lines',line:{{color:'#78350f',width:1,dash:'dashdot'}},visible:'legendonly'}},
+      {{x:D,y:DD_strat,name:'Strategy',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#7c3aed',width:1.5}},fill:'tozeroy',fillcolor:'rgba(124,58,237,0.08)'}},
+      {{x:D,y:DD_spy,name:'100% SPY',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#f59e0b',width:1}}}},
+      {{x:D,y:DD_qqq,name:'100% QQQ',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#06b6d4',width:1}}}},
+      {{x:D,y:DD_bt50,name:'50%BTAL+50%TQQQ',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#22c55e',width:1}}}},
+      {{x:D,y:DD_t1,name:'T1-22%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#d946ef',width:1}}}},
+      {{x:D,y:DD_t1_25,name:'T1-25%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#a855f7',width:1}}}},
+      {{x:D,y:DD_t1_20,name:'T1-20%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#ec4899',width:1}}}},
+      {{x:D,y:DD_t1_rv60,name:'T1-RV60',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#14b8a6',width:1}}}},
+      {{x:D,y:DD_t2,name:'T2-22%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#b45309',width:1}}}},
+      {{x:D,y:DD_t2_25,name:'T2-25%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#92400e',width:1}}}},
+      {{x:D,y:DD_t2_20,name:'T2-20%',type:'scatter',mode:'lines',hoverinfo:'none',line:{{color:'#78350f',width:1}}}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Drawdown',tickformat:'.1f',ticksuffix:'%',range:ddRange}}}},C);
+    setupSortedHover('ch-dd-full');
   }}
   else if(id==='ch-rolling') {{
     const ma=[];
@@ -1478,7 +1537,7 @@ function renderChart(id) {{
       ma.push(sl.reduce((a,b)=>a+b,0)/sl.length);
     }}
     Plotly.newPlot('ch-rolling',[
-      {{x:retDates,y:ma,name:'30-day Avg Return',type:'scatter',mode:'lines',
+      {{x:retDates,y:ma,name:'30-day Avg Return',type:'scatter',mode:'lines',hoverinfo:'none',
         line:{{color:'#7c3aed',width:1.5}},fill:'tozeroy',fillcolor:'rgba(124,58,237,0.05)'}},
     ],{{...L,yaxis:{{...L.yaxis,title:'Avg Daily Return (%)',ticksuffix:'%'}},showlegend:false}},C);
   }}
@@ -1523,17 +1582,17 @@ requestAnimationFrame(()=>{{ (tabCharts[0]||[]).forEach(renderChart); }});
 
 const ALL_D = D;  // full date array reference
 const PORTFOLIOS = [
-  {{name:'35tqqq+30btal+15gld+15xlp+5cure',color:'#7c3aed',eq:V_strat,dd:DD_strat,bg:'#f5f3ff'}},
-  {{name:'Timing1-RV20-22%',color:'#d946ef',eq:V_t1,dd:DD_t1,bg:'#fdf4ff'}},
-  {{name:'Timing1-RV20-25%',color:'#a855f7',eq:V_t1_25,dd:DD_t1_25,bg:'#faf5ff'}},
-  {{name:'Timing1-RV20-20%',color:'#ec4899',eq:V_t1_20,dd:DD_t1_20,bg:'#fdf2f8'}},
-  {{name:'Timing1-RV60-22%',color:'#14b8a6',eq:V_t1_rv60,dd:DD_t1_rv60,bg:'#f0fdfa'}},
-  {{name:'Timing2-RV20-22%',color:'#b45309',eq:V_t2,dd:DD_t2,bg:'#fef3c7'}},
-  {{name:'Timing2-RV20-25%',color:'#92400e',eq:V_t2_25,dd:DD_t2_25,bg:'#fefce8'}},
-  {{name:'Timing2-RV20-20%',color:'#78350f',eq:V_t2_20,dd:DD_t2_20,bg:'#fffbeb'}},
-  {{name:'100% SPY',color:'#f59e0b',eq:V_spy,dd:DD_spy,bg:''}},
-  {{name:'100% QQQ',color:'#06b6d4',eq:V_qqq,dd:DD_qqq,bg:''}},
-  {{name:'50%BTAL+50%TQQQ',color:'#22c55e',eq:V_bt50,dd:DD_bt50,bg:''}},
+  {{name:'35tqqq+30btal+15gld+15xlp+5cure',color:'#7c3aed',eq:V_strat,dd:DD_strat,bg:'#f5f3ff',dr:{f'{dr_strat:.2f}'} }},
+  {{name:'Timing1-RV20-22%',color:'#d946ef',eq:V_t1,dd:DD_t1,bg:'#fdf4ff',dr:0}},
+  {{name:'Timing1-RV20-25%',color:'#a855f7',eq:V_t1_25,dd:DD_t1_25,bg:'#faf5ff',dr:0}},
+  {{name:'Timing1-RV20-20%',color:'#ec4899',eq:V_t1_20,dd:DD_t1_20,bg:'#fdf2f8',dr:0}},
+  {{name:'Timing1-RV60-22%',color:'#14b8a6',eq:V_t1_rv60,dd:DD_t1_rv60,bg:'#f0fdfa',dr:0}},
+  {{name:'Timing2-RV20-22%',color:'#b45309',eq:V_t2,dd:DD_t2,bg:'#fef3c7',dr:0}},
+  {{name:'Timing2-RV20-25%',color:'#92400e',eq:V_t2_25,dd:DD_t2_25,bg:'#fefce8',dr:0}},
+  {{name:'Timing2-RV20-20%',color:'#78350f',eq:V_t2_20,dd:DD_t2_20,bg:'#fffbeb',dr:0}},
+  {{name:'100% SPY',color:'#f59e0b',eq:V_spy,dd:DD_spy,bg:'',dr:1}},
+  {{name:'100% QQQ',color:'#06b6d4',eq:V_qqq,dd:DD_qqq,bg:'',dr:1}},
+  {{name:'50%BTAL+50%TQQQ',color:'#22c55e',eq:V_bt50,dd:DD_bt50,bg:'',dr:{f'{dr_bt50:.2f}'} }},
 ];
 const SPY_IDX = PORTFOLIOS.findIndex(p=>p.name==='100% SPY');
 
@@ -1573,14 +1632,18 @@ function csStats(eq, i0, i1) {{
   const dsDev=Math.sqrt(dsSq/nr);
   const sortino=dsDev>0?(meanR/dsDev)*Math.sqrt(252):0;
 
-  // Drawdown
-  let peak=eq[i0], maxDD=0, ddDays=0, longestDD=0;
+  // Drawdown with date tracking
+  let peak=eq[i0], peakIdx=i0, maxDD=0, maxDDpeakIdx=i0, maxDDtroughIdx=i0;
+  let ddDays=0, longestDD=0, longestStart=i0, longestEnd=i0, curStart=i0;
   let ddSum=0, ddCount=0;
   for(let i=i0;i<=i1;i++){{
-    if(eq[i]>=peak){{peak=eq[i];ddDays=0;}}
+    if(eq[i]>=peak){{peak=eq[i];peakIdx=i;ddDays=0;curStart=i;}}
     const dd=(eq[i]-peak)/peak*100;
-    if(dd<0){{ddDays++;ddSum+=Math.abs(dd);ddCount++;longestDD=Math.max(longestDD,ddDays);}}
-    maxDD=Math.max(maxDD,Math.abs(dd));
+    if(dd<0){{
+      ddDays++;ddSum+=Math.abs(dd);ddCount++;
+      if(ddDays>longestDD){{longestDD=ddDays;longestStart=curStart;longestEnd=i;}}
+    }}
+    if(Math.abs(dd)>maxDD){{maxDD=Math.abs(dd);maxDDpeakIdx=peakIdx;maxDDtroughIdx=i;}}
   }}
   const avgDD=ddCount>0?ddSum/ddCount:0;
   const longestYrs=(longestDD/252);
@@ -1597,7 +1660,9 @@ function csStats(eq, i0, i1) {{
   const ulcer=Math.sqrt(ddSqAll/(i1-i0+1));
   const upi=ulcer>0?cagr/ulcer:0;
 
-  return {{endVal:ev,cumRet,cagr,maxDD,avgDD,longestYrs,vol,sharpe,sortino,calmar,ulcer,upi}};
+  return {{endVal:ev,cumRet,cagr,maxDD,avgDD,longestYrs,vol,sharpe,sortino,calmar,ulcer,upi,
+    maxDDstart:ALL_D[maxDDpeakIdx]||'',maxDDend:ALL_D[maxDDtroughIdx]||'',
+    longestStart:ALL_D[longestStart]||'',longestEnd:ALL_D[longestEnd]||''}};
 }}
 
 function csBeta(eq, bench, i0, i1) {{
@@ -1671,16 +1736,15 @@ function recalcAll(d0, d1) {{
       <td class="val">${{fmtD(s.endVal || 0)}}</td>
       <td class="val">${{fmtP(s.cumRet || 0)}}</td>
       <td class="val">${{fmtP(s.cagr || 0)}}</td>
-      <td class="val">-${{fmtP(s.maxDD || 0)}}</td>
+      <td class="val" title="${{s.maxDDstart||''}} to ${{s.maxDDend||''}}" style="cursor:help">-${{fmtP(s.maxDD || 0)}}</td>
       <td class="val">-${{fmtP(s.avgDD || 0)}}</td>
-      <td class="val">${{(s.longestYrs || 0).toFixed(2)}} yrs</td>
+      <td class="val" title="${{s.longestStart||''}} to ${{s.longestEnd||''}}" style="cursor:help">${{(s.longestYrs || 0).toFixed(2)}} yrs</td>
       <td class="val">${{fmtP(s.vol || 0)}}</td>
       <td class="val">${{(s.sharpe || 0).toFixed(2)}}</td>
       <td class="val">${{(s.sortino || 0).toFixed(2)}}</td>
       <td class="val">${{(s.calmar || 0).toFixed(2)}}</td>
       <td class="val">${{(s.ulcer || 0).toFixed(2)}}</td>
       <td class="val">${{(s.upi || 0).toFixed(2)}}</td>
-      <td class="val">-</td>
       <td class="val">${{beta.toFixed(2)}}</td>
     </tr>`;
   }});
